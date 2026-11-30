@@ -9,7 +9,7 @@ of ring buffer plus the current instruction) and is dropped after transcription.
   pushkin.py --file clip.wav [--realtime]   run a WAV through the same pipeline
 
 Events go to stdout as JSON lines ({"state": ...} / {"event": ...}) for the menu-bar shell.
-Commands come on stdin, one per line: mute, unmute, toggle, quit.
+Commands come on stdin, one per line: mute, unmute, toggle, quit, cues normal|quiet|off.
 """
 import argparse
 import io
@@ -58,8 +58,12 @@ CANCEL_RE = re.compile(r"^(cancel|never ?mind|forget it|scratch that|ignore that
 WAKE_PREFIX_RE = re.compile(
     r"^\W*(?:(?:hey|hi|okay|ok|oi)\W+)?(?:[pbgkq]u[sz]?h?[\s-]?k[ie]ns?|push[\s-]?in|pushkin\w*|question)\b\W*",
     re.I)
+# Whisper's spelling of a spoken "over" at the very end: heard as "Olva", "Ova", "Over." ...
+# Anchored to the end of the transcript, so "turn it over to me" keeps its "over".
+OVER_WORD = r"(?:over|ova|ovah|ovar|olva|olver|olvah|oava|ovuh)"
 END_SUFFIX_RE = re.compile(
-    r"\W*\b(?:(?:end|and) of (?:the )?instructions?|end instruction|over and out|roger(?: that)?|over)\W*$", re.I)
+    r"[\s,;:-]*\b(?:(?:end|and) of (?:the )?instructions?|end instruction|" + OVER_WORD +
+    r"(?:[\s,.!-]+and out)?|roger(?: that)?)[\s.!?,]*$", re.I)
 
 
 def emit(**obj):
@@ -97,8 +101,8 @@ def clean_transcript(text):
     text = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", text).strip()
     for _ in range(2):
         text = WAKE_PREFIX_RE.sub("", text).strip()
-    for _ in range(2):
-        text = END_SUFFIX_RE.sub("", text).strip()
+    # once: "hand it over, over" must keep the first "over"
+    text = END_SUFFIX_RE.sub("", text, count=1).strip()
     text = text.strip(" ,;:-")
     if text and text[-1] not in ".?!":
         text += "."
@@ -110,48 +114,138 @@ def ends_with_end_phrase(words):
     return any(tail == p or tail.endswith(" " + p) for p in END_PHRASES)
 
 
+class Output:
+    """The current default output device, read fresh from CoreAudio on every call, so a
+    switch to AirPods or a display mid-session is picked up without a restart."""
+    import ctypes as C
+    _ca = C.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+    _cf = C.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    _cf.CFStringGetCString.argtypes = [C.c_void_p, C.c_char_p, C.c_long, C.c_uint32]
+    _cf.CFRelease.argtypes = [C.c_void_p]
+
+    class _Addr(C.Structure):
+        import ctypes as C
+        _fields_ = [("sel", C.c_uint32), ("scope", C.c_uint32), ("elem", C.c_uint32)]
+
+    @staticmethod
+    def _cc(code):
+        return int.from_bytes(code.encode(), "big")
+
+    @classmethod
+    def _get(cls, obj, sel, ctype, scope="glob", elem=0):
+        C = cls.C
+        addr = cls._Addr(cls._cc(sel), cls._cc(scope), elem)
+        if not cls._ca.AudioObjectHasProperty(C.c_uint32(obj), C.byref(addr)):
+            return None
+        val = ctype()
+        size = C.c_uint32(C.sizeof(val))
+        err = cls._ca.AudioObjectGetPropertyData(C.c_uint32(obj), C.byref(addr), 0, None,
+                                                 C.byref(size), C.byref(val))
+        return None if err else val.value
+
+    @classmethod
+    def state(cls):
+        """{'name', 'virtual', 'muted', 'volume' (0..1, None if the device has no software
+        volume, like HDMI/DisplayPort speakers that use their own knob)}."""
+        C = cls.C
+        dev = cls._get(1, "dOut", C.c_uint32)  # 1 = kAudioObjectSystemObject
+        if not dev:
+            return None
+        name = ""
+        ref = cls._get(dev, "lnam", C.c_void_p)
+        if ref:
+            buf = C.create_string_buffer(256)
+            if cls._cf.CFStringGetCString(ref, buf, 256, 0x08000100):
+                name = buf.value.decode()
+            cls._cf.CFRelease(ref)
+        vol = cls._get(dev, "vmvc", C.c_float, "outp")  # virtual main volume (what the menu bar shows)
+        if vol is None:
+            chans = [cls._get(dev, "volm", C.c_float, "outp", e) for e in (0, 1, 2)]
+            chans = [v for v in chans if v is not None]
+            vol = max(chans) if chans else None
+        mute = cls._get(dev, "mute", C.c_uint32, "outp")
+        return {"name": name, "virtual": cls._get(dev, "tran", C.c_uint32) == cls._cc("virt"),
+                "muted": bool(mute), "volume": vol}
+
+
+def alert_volume():
+    """System Settings > Sound > Alert volume (0..1). System sounds play at this times the
+    output volume, so cues scaled by it are never louder than an ordinary alert."""
+    try:
+        out = subprocess.run(["defaults", "read", "-g", "com.apple.sound.beep.volume"],
+                             capture_output=True, text=True, timeout=1).stdout.strip()
+        return min(1.0, max(0.0, float(out))) if out else 1.0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 1.0
+
+
 class Cues:
-    def __init__(self, device=None, enabled=True):
+    """Start/stop sounds. Always on the current default output, so the owner's volume key,
+    mute and device choice apply exactly as they do to every other sound on the Mac.
+
+    Level: the files peak at -8 dBFS; LEVELS scales them so "normal" sits at the loudness of
+    the stock Tink alert (RMS about -28 dBFS) and "quiet" 8 dB under that. Then times the
+    alert volume. Muted or zero-volume output plays nothing at all."""
+    LEVELS = {"normal": 0.5, "quiet": 0.2, "off": 0.0}
+
+    def __init__(self, device=None, enabled=True, level=None):
         self.dir = ROOT / "assets"
         self.enabled = enabled
-        self.device = device
+        self.device = device  # explicit override only (tests); None = system default output
+        self.level = level or os.environ.get("PUSHKIN_CUE_LEVEL") or "normal"
+        self._warned = None
+
+    def set_level(self, level):
+        if level in self.LEVELS:
+            self.level = level
+            log(f"cue level {level}")
+
+    def plan(self, name):
+        """(path, gain, why) for a cue right now; gain 0 means stay silent."""
+        path = self.dir / f"{name}.wav"
+        if not self.enabled or not path.exists():
+            return path, 0.0, "disabled"
+        gain = self.LEVELS.get(self.level, 0.5)
+        if gain <= 0:
+            return path, 0.0, "cues off"
+        if self.device is None:
+            try:
+                out = Output.state()
+            except Exception as e:  # CoreAudio unreachable: still respect the volume (afplay does)
+                out = None
+                log(f"cue: output query failed: {e}")
+            if out:
+                if out["muted"]:
+                    return path, 0.0, f"{out['name']} muted"
+                if out["volume"] is not None and out["volume"] <= 0.001:
+                    return path, 0.0, f"{out['name']} at zero volume"
+                if out["virtual"] and self._warned != out["name"]:
+                    self._warned = out["name"]
+                    log(f"cue: default output is {out['name']} (virtual), cues go there too")
+        gain *= alert_volume()
+        return path, gain, "ok"
 
     def play(self, name):
-        if not self.enabled:
+        path, gain, why = self.plan(name)
+        if gain <= 0:
+            if why not in ("disabled", "cues off"):
+                log(f"cue {name} skipped: {why}")
             return
-        path = self.dir / f"{name}.wav"
-        if not path.exists():
+        if self.device is None:
+            # afplay opens the default device fresh each time and the OS applies its volume.
+            subprocess.Popen(["afplay", "-v", f"{gain:.4f}", str(path)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return
-        device = self.device or self.audible_device()
-        if device is None:
-            subprocess.Popen(["afplay", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return
-        threading.Thread(target=self._play_on, args=(path, device), daemon=True).start()
+        threading.Thread(target=self._play_on, args=(path, self.device, gain), daemon=True).start()
 
     @staticmethod
-    def audible_device():
-        """None = system default. A virtual default output (BlackHole, a recorder's loopback)
-        would swallow the cue, so then use the built-in speakers."""
-        try:
-            import sounddevice as sd
-            default = sd.query_devices(kind="output")["name"]
-            if not re.search(r"blackhole|loopback|soundflower|virtual", default, re.I):
-                return None
-            for d in sd.query_devices():
-                if d["max_output_channels"] > 0 and re.search(r"speakers", d["name"], re.I):
-                    return d["name"]
-        except Exception:
-            pass
-        return None
-
-    @staticmethod
-    def _play_on(path, device):
+    def _play_on(path, device, gain):
         try:
             import sounddevice as sd
             with wave.open(str(path)) as w:
                 a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
                 rate = w.getframerate()
-            sd.play(a, rate, device=device, blocking=True)
+            sd.play(a * gain, rate, device=device, blocking=True)
         except Exception as e:
             log(f"cue failed: {e}")
 
@@ -346,6 +440,8 @@ class Engine:
                 self.set_muted(False)
             elif c == "toggle":
                 self.set_muted(not self.muted)
+            elif c.startswith("cues "):
+                self.cues.set_level(c.split()[1])
             elif c == "quit":
                 self.running = False
                 break
