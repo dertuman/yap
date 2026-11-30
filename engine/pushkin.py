@@ -54,7 +54,9 @@ WAKE_GRAMMAR = ["pushkin", "push", "pushing", "in", "kick", "kin", "cushion", "q
                 "put", "skin", "bush", "putin", "pumpkin", "cousin", "hey", "[unk]"]
 END_PHRASES = ["end of instructions", "end of instruction", "and of instruction", "and of instructions",
                "end instruction", "over and out", "roger that", "roger", "over"]
-CANCEL_RE = re.compile(r"^(cancel|never ?mind|forget it|scratch that|ignore that)\b", re.I)
+# The whole instruction is only one of these: drop it. A full match, never a prefix, so
+# "cancel the subscription, over" is sent.
+CANCEL_RE = re.compile(r"^(?:cancel|never ?mind|forget it|scratch that|ignore that|discard)[.!]?$", re.I)
 WAKE_PREFIX_RE = re.compile(
     r"^\W*(?:(?:hey|hi|okay|ok|oi)\W+)?(?:[pbgkq]u[sz]?h?[\s-]?k[ie]ns?|push[\s-]?in|pushkin\w*|question)\b\W*",
     re.I)
@@ -64,6 +66,51 @@ OVER_WORD = r"(?:over|ova|ovah|ovar|olva|olver|olvah|oava|ovuh)"
 END_SUFFIX_RE = re.compile(
     r"[\s,;:-]*\b(?:(?:end|and) of (?:the )?instructions?|end instruction|" + OVER_WORD +
     r"(?:[\s,.!-]+and out)?|roger(?: that)?)[\s.!?,]*$", re.I)
+
+
+# Discard: said as the last words ("..., scratch that"), the message is thrown away instead
+# of sent. Not the bare word "cancel", which turns up in real instructions. Accuracy of each
+# candidate on synthesized clips: tests/abort_phrases.py, REPORT.md.
+DISCARD_PHRASES = ["scratch that", "never mind"]
+# How whisper and Vosk spell each candidate (lowercase, punctuation already removed).
+DISCARD_FORMS = {
+    "scratch that": r"scratch(?:ed)? (?:that|dat|dad|this)",
+    "never mind": r"never ?mind|nevermind|never mine",
+    "strike that": r"strike (?:that|this)",
+    "delete that": r"delete (?:that|this)",
+    "discard": r"discard(?: (?:that|it|this))?",
+    "forget it": r"forget (?:it|that)",
+    "abort": r"abort",
+    "don't send": r"don'?t send(?: (?:it|that|this))?",
+}
+# "Pushkin" as whisper and the small Vosk model (no such word in its vocabulary) render it.
+PUSHKIN_WORD = r"(?:[pbk]ushkin\w*|push ?kin|pushing|bushkin|cushion|question|pocket)"
+END_WORD = r"(?:" + OVER_WORD + r"(?: and out)?|roger(?: that)?|(?:end|and) of (?:the )?instructions?|end instruction)"
+
+
+def _norm(text):
+    return " ".join(re.sub(r"[^a-z0-9']+", " ", text.lower().replace("\u2019", "'")).split())
+
+
+def _discard_re(phrases):
+    alt = "|".join(DISCARD_FORMS[p] for p in phrases)
+    # optional "Pushkin" around it and an end word after it: "never mind, Pushkin, over"
+    return re.compile(r"(?:^|\s)(?:" + alt + r")(?: " + PUSHKIN_WORD + r")?(?: " + END_WORD + r")?$")
+
+
+DISCARD_RE = _discard_re(DISCARD_PHRASES)
+
+
+def discard_phrase(text, phrases=None):
+    """True when the transcript ends with a discard phrase."""
+    rx = _discard_re(phrases) if phrases else DISCARD_RE
+    return bool(rx.search(_norm(re.sub(r"\[[^\]]*\]|\([^)]*\)", "", text))))
+
+
+def ends_with_discard_phrase(words, phrases=None):
+    """Live check on the small Vosk model's words. It has no "Pushkin" and turns a trailing one
+    into anything, so one unknown last word is allowed; whisper confirms afterwards."""
+    return discard_phrase(" ".join(words[-6:]), phrases) or discard_phrase(" ".join(words[-6:-1]), phrases)
 
 
 def emit(**obj):
@@ -454,7 +501,7 @@ class Engine:
             with wave.open(str(self.args.file)) as w:
                 assert w.getframerate() == RATE and w.getnchannels() == 1
                 a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
-            a = np.concatenate([a, np.zeros(RATE * 6, dtype=np.int16)])  # trailing room to finish
+            a = np.concatenate([a, np.zeros(RATE * 10, dtype=np.int16)])  # room for the silence end
             for i in range(0, len(a), CHUNK):
                 if self.args.realtime:
                     time.sleep(CHUNK / RATE)
@@ -574,6 +621,7 @@ class Engine:
         noise = None
         last_loud = wake_pos
         end_reason = None
+        nudged = False
         for chunk in source:
             if not self.running or self.muted:
                 return
@@ -605,6 +653,18 @@ class Engine:
             if body and ends_with_end_phrase(seen) and now - last_word_change >= 0.6:
                 end_reason = "phrase"
                 break
+            if body and ends_with_discard_phrase(seen) and now - last_word_change >= 0.6:
+                end_reason = "discard phrase"
+                break
+            # A pause is not the end: thinking mid-sentence must not send half a thought.
+            # After `nudge` s of quiet a soft tick says "still recording, say over"; only a
+            # much longer silence sends without the end word.
+            if (heard_speech or body) and silent_for >= self.args.nudge and not nudged:
+                nudged = True
+                self.cues.play("nudge")
+                emit(event="nudge", after=round(silent_for, 1))
+            elif silent_for < 1.0:
+                nudged = False
             if (heard_speech or body) and silent_for >= self.args.silence:
                 end_reason = "silence"
                 break
@@ -622,7 +682,10 @@ class Engine:
             self.cues.play("cancel")
             emit(event="cancelled", reason=end_reason)
             return
-        pcm = np.concatenate(audio)
+        # Drop the trailing quiet (up to 8 s of it now): whisper invents "Thank you." in silence.
+        keep = len(audio) - max(0, int((now - max(last_loud, last_word_change) - 0.8) * RATE / CHUNK)) \
+            if end_reason == "silence" else len(audio)
+        pcm = np.concatenate(audio[:max(keep, 1)])
         audio.clear()
         try:
             raw = self.whisper.transcribe(pcm)
@@ -632,6 +695,10 @@ class Engine:
             return
         del pcm  # instruction audio is gone from here on
         t_text = time.time()
+        if discard_phrase(raw):
+            self.cues.play("discard")
+            emit(event="discarded", reason=end_reason, raw=raw)
+            return
         text = clean_transcript(raw)
         if not text or CANCEL_RE.match(text) or len(re.sub(r"\W", "", text)) < 2:
             self.cues.play("cancel")
@@ -663,7 +730,9 @@ def main():
     ap.add_argument("--partial-hits", type=int, default=2)
     ap.add_argument("--conf", type=float, default=0.0, help="min Vosk word confidence on final results")
     ap.add_argument("--preroll", type=float, default=2.5, help="seconds kept before the wake")
-    ap.add_argument("--silence", type=float, default=4.0, help="stop after this much silence")
+    ap.add_argument("--silence", type=float, default=8.0,
+                    help="send without the end word after this much silence")
+    ap.add_argument("--nudge", type=float, default=5.0, help="soft 'still recording' tick after this much silence")
     ap.add_argument("--no-speech", type=float, default=6.0, help="cancel if nothing said after wake")
     ap.add_argument("--max-len", type=float, default=120.0)
     ap.add_argument("--vosk-model", type=Path, default=VOSK_MODEL)

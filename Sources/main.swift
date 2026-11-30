@@ -140,6 +140,21 @@ final class App: NSObject, NSApplicationDelegate {
         case "cancelled":
             appendLog("cancelled: \(obj["reason"] ?? "")\n")
             flash("Cancelled")
+        case "discarded":
+            let f = DateFormatter()
+            f.timeStyle = .short
+            lastLine.title = "Discarded at \(f.string(from: Date())), nothing sent"
+            appendLog("discarded (\(obj["reason"] ?? ""))\n")
+            flash("Discarded")
+        case "nudge":
+            appendLog("nudge after \(obj["after"] ?? "?")s quiet\n")
+            stateLine.title = "Still recording, end with “over”"
+        case "notice":
+            // Generic, so later engine changes can show text without rebuilding the app
+            // (a rebuild can cost the microphone grant).
+            if let t = obj["flash"] as? String { flash(t) }
+            if let t = obj["last"] as? String { lastLine.title = t.count > 70 ? String(t.prefix(70)) + "…" : t }
+            if let t = obj["log"] as? String { appendLog(t + "\n") }
         case "level":
             appendLog("input peak \(obj["peak_db"] ?? "?") dBFS (30 s)\n")
         case "rejected":
@@ -172,7 +187,9 @@ final class App: NSObject, NSApplicationDelegate {
             button.image = tint == nil ? img : img?.withSymbolConfiguration(.init(paletteColors: [tint!]))
             button.toolTip = "Pushkin Voice: \(label)"
         }
-        if state != "error" || stateLine.title.isEmpty { stateLine.title = label }
+        if (state != "error" || stateLine.title.isEmpty) && !(state == "awake" && stateLine.title.hasPrefix("Still")) {
+            stateLine.title = label
+        }
         if let until = muteUntil, muted {
             let f = DateFormatter()
             f.timeStyle = .short
