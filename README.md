@@ -158,6 +158,8 @@ Click the menu bar mic for the settings:
 - **History.** Every dictation is saved (transcript plus audio) under `~/Library/Application Support/Yap/history`. Click an entry to copy it back to the clipboard; hold ⌥ to play the recording instead; hover for the full text, date, and duration. Turn off Save History to stop saving transcripts and audio, and Clear History wipes what's there.
 - **Stats.** See your total words, characters (including spaces and punctuation), successful recordings, and recording time. Starts with your existing saved history, then keeps counting, even with Save History off or after clearing history. Only totals are stored, locally on your Mac. Older recordings already removed from history can't be counted. Reset Stats starts the counters over without deleting history.
 
+- **Pushkin.** Optional always-on voice front door, hosted by Yap so one app owns the microphone. Say "Pushkin", wait for the go sound, speak, end with "over" (or "roger", "end of instruction"); "scratch that" or "never mind" at the end throws it away. The text goes to the door T3 thread as `Voice: ...`. While you dictate (and while Call Copilot captures a call) Pushkin is paused, plus one second after, so saying "Pushkin" mid-dictation never wakes it; starting a dictation while Pushkin is recording drops that instruction. The submenu shows the last message, mutes (also Ctrl-Option-Cmd-P) or mutes for an hour. It uses Yap's microphone grant and Yap's whisper server. Install or update the engine from the `pushkin-voice` repo with `./install.sh`; without it the item reads "not installed". Log: `~/Library/Logs/PushkinVoice.log`.
+
 Want Yap to start when your Mac starts? System Settings > General > Login Items, add Yap.
 
 ## Privacy and storage

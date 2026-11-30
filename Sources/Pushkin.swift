@@ -1,0 +1,320 @@
+import AppKit
+import Carbon.HIToolbox
+
+/// Pushkin, the always-on voice front door, hosted inside Yap so one app owns the microphone.
+///
+/// Runs the Pushkin engine (pushkin-voice repo, installed to Application Support by its
+/// install.sh) as a child process. Being Yap's child, it uses Yap's microphone grant and Yap's
+/// already-loaded whisper-server. While Yap dictates (or captures a call) the engine is held:
+/// audio from then until a second after the release never reaches the wake detector, so
+/// "Pushkin" said mid-dictation does not wake it. Everything else (end words, "scratch that",
+/// nudge and send timing, cues that follow the output volume, delivery to the door thread)
+/// is the engine's, unchanged.
+final class PushkinHost {
+    enum State: String {
+        case off, starting, listening, paused, awake, transcribing, sending, muted, error
+    }
+
+    private(set) var state = State.off
+    private(set) var detail = ""
+    private(set) var lastTitle = "Nothing sent yet"
+    private(set) var flashText: String?
+    private(set) var muteUntil: Date?
+    var onChange: (() -> Void)?
+
+    private var engine: Process?
+    private var engineIn: FileHandle?
+    private var holds = Set<String>()
+    private var restarts: [Date] = []
+    private var flashTimer: Timer?
+    private var hotKeyRef: EventHotKeyRef?
+    private var stopping = false
+    private let defaults = UserDefaults.standard
+    private let logURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/PushkinVoice.log")
+
+    /// The engine runtime outside ~/Documents (reading Documents would make macOS ask).
+    private var root: URL {
+        if let dir = defaults.string(forKey: "pushkinRoot") {
+            return URL(fileURLWithPath: NSString(string: dir).expandingTildeInPath)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/PushkinVoice/runtime")
+    }
+
+    var installed: Bool {
+        FileManager.default.isExecutableFile(atPath: root.appendingPathComponent(".venv/bin/python").path)
+    }
+
+    var muted: Bool { defaults.bool(forKey: "pushkinMuted") }
+
+    // MARK: lifecycle
+
+    func start() {
+        guard installed else {
+            state = .off
+            detail = "Not installed: run pushkin-voice/install.sh"
+            onChange?()
+            return
+        }
+        registerHotKey()
+        Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            guard let self, let until = self.muteUntil, Date() >= until else { return }
+            self.setMuted(false)
+        }
+        startEngine()
+    }
+
+    func stop() {
+        stopping = true
+        send("quit")
+        let p = engine
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { p?.terminate() }
+        Thread.sleep(forTimeInterval: 0.6)
+    }
+
+    // MARK: interlock
+
+    /// Something else owns the microphone's meaning now (a dictation, a call).
+    func hold(_ who: String) {
+        guard holds.insert(who).inserted else { return }
+        send("hold \(who)")
+    }
+
+    func release(_ who: String) {
+        guard holds.remove(who) != nil else { return }
+        send("release \(who)")
+    }
+
+    // MARK: mute
+
+    func setMuted(_ value: Bool) {
+        defaults.set(value, forKey: "pushkinMuted")
+        if !value { muteUntil = nil }
+        send(value ? "mute" : "unmute")
+        onChange?()
+    }
+
+    func toggleMute() { setMuted(!muted) }
+
+    func muteForAnHour() {
+        muteUntil = Date().addingTimeInterval(3600)
+        setMuted(true)
+    }
+
+    func openLog() { NSWorkspace.shared.open(logURL) }
+
+    // MARK: presentation
+
+    var title: String {
+        if !installed { return "Pushkin: not installed" }
+        if muted {
+            if let until = muteUntil {
+                let f = DateFormatter()
+                f.timeStyle = .short
+                return "Pushkin: muted until \(f.string(from: until))"
+            }
+            return "Pushkin: muted"
+        }
+        switch state {
+        case .listening: return "Pushkin: listening"
+        case .paused: return "Pushkin: paused while you dictate"
+        case .awake: return detail.isEmpty ? "Pushkin: recording, end with \u{201C}over\u{201D}" : "Pushkin: \(detail)"
+        case .transcribing: return "Pushkin: transcribing"
+        case .sending: return "Pushkin: sending to the door"
+        case .muted: return "Pushkin: muted"
+        case .error: return "Pushkin: \(detail.isEmpty ? "error, see log" : detail)"
+        case .starting: return "Pushkin: starting\u{2026}"
+        case .off: return "Pushkin: \(detail.isEmpty ? "off" : detail)"
+        }
+    }
+
+    /// Menu bar icon while Yap itself is idle; nil keeps Yap's own.
+    var icon: (String, NSColor?)? {
+        switch state {
+        case .awake: return ("ear", .systemRed)
+        case .transcribing: return ("waveform", .systemOrange)
+        case .sending: return ("paperplane.fill", .systemBlue)
+        case .error: return ("exclamationmark.triangle", .systemYellow)
+        default: return nil
+        }
+    }
+
+    // MARK: engine
+
+    private func startEngine() {
+        if standaloneRunning() {
+            state = .error
+            detail = "quit the old Pushkin Voice app (pushkin-voice/install.sh retires it)"
+            appendLog("standalone Pushkin Voice is running; not starting a second listener\n")
+            onChange?()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.startEngine() }
+            return
+        }
+        let p = Process()
+        p.executableURL = root.appendingPathComponent(".venv/bin/python")
+        p.arguments = ["-u", root.appendingPathComponent("engine/pushkin.py").path]
+            + (defaults.stringArray(forKey: "pushkinArgs") ?? [])
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        // Yap's whisper-server (Transcriber) is always loaded: no second 750 MB copy.
+        env["PUSHKIN_WHISPER_PORT"] = "8767"
+        env["PUSHKIN_WHISPER_EXTERNAL"] = "1"
+        if let device = defaults.string(forKey: "pushkinDevice") { env["PUSHKIN_DEVICE"] = device }
+        p.environment = env
+        let out = Pipe(), err = Pipe(), inp = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.standardInput = inp
+        var buffer = Data()
+        out.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let d = h.availableData
+            guard !d.isEmpty else { return }
+            buffer.append(d)
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let line = buffer.subdata(in: buffer.startIndex..<nl)
+                buffer.removeSubrange(buffer.startIndex...nl)
+                DispatchQueue.main.async { self?.handle(line) }
+            }
+        }
+        err.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let d = h.availableData
+            if !d.isEmpty { self?.appendLog(String(decoding: d, as: UTF8.self)) }
+        }
+        p.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async { self?.engineEnded(proc.terminationStatus) }
+        }
+        do {
+            try p.run()
+        } catch {
+            appendLog("engine failed to start: \(error)\n")
+            state = .error
+            onChange?()
+            return
+        }
+        engine = p
+        engineIn = inp.fileHandleForWriting
+        state = .starting
+        appendLog("engine started in Yap, pid \(p.processIdentifier)\n")
+        if muted { send("mute") }
+        for who in holds { send("hold \(who)") }
+        onChange?()
+    }
+
+    private func standaloneRunning() -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-f", "Pushkin Voice.app/Contents/MacOS/PushkinVoice"]
+        p.standardOutput = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+
+    private func engineEnded(_ status: Int32) {
+        appendLog("engine exited \(status)\n")
+        engine = nil
+        engineIn = nil
+        if stopping { return }
+        restarts = restarts.filter { $0.timeIntervalSinceNow > -300 } + [Date()]
+        if restarts.count > 5 {
+            state = .error
+            detail = "engine keeps crashing, see log"
+            onChange?()
+            return
+        }
+        state = .starting
+        onChange?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.startEngine() }
+    }
+
+    private func send(_ command: String) {
+        guard let engineIn, let data = (command + "\n").data(using: .utf8) else { return }
+        try? engineIn.write(contentsOf: data)
+    }
+
+    private func handle(_ line: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+        if let s = obj["state"] as? String {
+            state = State(rawValue: s) ?? .starting
+            detail = obj["error"] as? String ?? ""
+            appendLog("state \(s)" + (detail.isEmpty ? "" : ": \(detail)")
+                + ((obj["by"] as? [String]).map { " (\($0.joined(separator: ", ")))" } ?? "") + "\n")
+        }
+        switch obj["event"] as? String {
+        case "sent":
+            let text = obj["text"] as? String ?? ""
+            lastTitle = "Sent: " + (text.count > 60 ? String(text.prefix(60)) + "\u{2026}" : text)
+            appendLog("sent (\(text.count) chars, \(obj["wake_to_sent"] ?? "?")s after wake)\n")
+            flash("Sent")
+        case "cancelled":
+            appendLog("cancelled: \(obj["reason"] ?? "")\n")
+            // Dictation taking over is not news: Yap's own start sound already says so.
+            if obj["reason"] as? String != "dictation started" { flash("Cancelled") }
+        case "discarded":
+            let f = DateFormatter()
+            f.timeStyle = .short
+            lastTitle = "Discarded at \(f.string(from: Date())), nothing sent"
+            appendLog("discarded (\(obj["reason"] ?? ""))\n")
+            flash("Discarded")
+        case "nudge":
+            appendLog("nudge after \(obj["after"] ?? "?")s quiet\n")
+            detail = "still recording, end with \u{201C}over\u{201D}"
+        case "notice":
+            if let t = obj["flash"] as? String { flash(t) }
+            if let t = obj["last"] as? String { lastTitle = t.count > 70 ? String(t.prefix(70)) + "\u{2026}" : t }
+            if let t = obj["log"] as? String { appendLog(t + "\n") }
+        case "hold", "release":
+            appendLog("\(obj["event"]!) \(obj["who"] ?? "")\n")
+        case "level":
+            appendLog("input peak \(obj["peak_db"] ?? "?") dBFS (30 s)\n")
+        case "rejected":
+            appendLog("wake rejected by verifier\n")
+        case "error":
+            appendLog("error: \(obj["error"] ?? "")\n")
+            flash("Not sent")
+        default: break
+        }
+        onChange?()
+    }
+
+    private func flash(_ text: String) {
+        flashText = text
+        flashTimer?.invalidate()
+        flashTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
+            self?.flashText = nil
+            self?.onChange?()
+        }
+    }
+
+    private func appendLog(_ s: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let lines = s.split(separator: "\n").map { "\(stamp) \($0)\n" }.joined()
+        guard let data = lines.data(using: .utf8) else { return }
+        if let h = try? FileHandle(forWritingTo: logURL) {
+            h.seekToEndOfFile()
+            h.write(data)
+            try? h.close()
+        } else {
+            try? data.write(to: logURL)
+        }
+    }
+
+    // MARK: hotkey (Carbon: needs no Accessibility)
+
+    /// Ctrl-Option-Cmd-P mutes and unmutes, the same chord the standalone app used.
+    private func registerHotKey() {
+        guard hotKeyRef == nil else { return }
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, ctx in
+            guard let ctx else { return noErr }
+            let host = Unmanaged<PushkinHost>.fromOpaque(ctx).takeUnretainedValue()
+            DispatchQueue.main.async { host.toggleMute() }
+            return noErr
+        }, 1, &spec, me, nil)
+        let id = EventHotKeyID(signature: OSType(0x50534B4E), id: 1)  // 'PSKN'
+        RegisterEventHotKey(UInt32(kVK_ANSI_P), UInt32(controlKey | optionKey | cmdKey), id,
+                            GetApplicationEventTarget(), 0, &hotKeyRef)
+    }
+}

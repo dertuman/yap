@@ -20,9 +20,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let copilot = CallCopilot()
     private var callItem: NSMenuItem!
     private var callStatusItem: NSMenuItem!
+    private let pushkin = PushkinHost()
+    private var pushkinItem: NSMenuItem!
+    private var pushkinMenu: NSMenu!
+    private var baseIcon: (name: String, tint: NSColor?) = ("mic", nil)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        // Variable length: Pushkin briefly shows "Sent" or "Discarded" next to the icon.
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         setIcon("mic")
         statusItem.menu = buildMenu()
         refreshMenu()
@@ -35,11 +40,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         copilot.onChange = { [weak self] in self?.refreshCallState() }
         copilot.startPolling()
+
+        pushkin.onChange = { [weak self] in self?.refreshPushkin() }
+        pushkin.start()
     }
 
     private func refreshCallState() {
         DispatchQueue.main.async {
             let on = self.copilot.capturing
+            // A call is talk, not instructions: Pushkin stays asleep while it is captured.
+            if on { self.pushkin.hold("call") } else { self.pushkin.release("call") }
             self.callItem.title = on ? "End Call" : "Start Call Copilot"
             self.callStatusItem.isHidden = self.copilot.lastError == nil
             self.callStatusItem.title = self.copilot.lastError ?? ""
@@ -64,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        pushkin.stop()
         transcriber.stopServer()
         copilot.shutdown()
     }
@@ -90,6 +101,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         callStatusItem.isEnabled = false
         callStatusItem.isHidden = true
         menu.addItem(callStatusItem)
+        menu.addItem(.separator())
+
+        pushkinMenu = NSMenu()
+        pushkinMenu.delegate = self
+        pushkinItem = NSMenuItem(title: "Pushkin", action: nil, keyEquivalent: "")
+        pushkinItem.submenu = pushkinMenu
+        pushkinItem.toolTip = "Say \u{201C}Pushkin\u{201D}, speak, end with \u{201C}over\u{201D}. Sent to the door thread. Paused while you dictate."
+        menu.addItem(pushkinItem)
         menu.addItem(.separator())
 
         let triggerMenu = NSMenu()
@@ -218,6 +237,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func beginRecording() {
+        // First, before anything is said: nothing of this dictation may wake Pushkin.
+        pushkin.hold("dictation")
         paster.rememberTarget()
         do {
             try recorder.start()
@@ -231,6 +252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func endRecording() {
         let recording = recorder.stop()
+        pushkin.release("dictation")
         Chime.shared.recordingStopped()
         guard let wav = recording else {
             setIcon("mic")
@@ -260,8 +282,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func cancelRecording() {
         recorder.cancel()
+        pushkin.release("dictation")
         setIcon("mic")
     }
+
+    private func refreshPushkin() {
+        pushkinItem.title = pushkin.title
+        renderIcon()
+    }
+
+    private func updatePushkinMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let last = NSMenuItem(title: pushkin.lastTitle, action: nil, keyEquivalent: "")
+        last.isEnabled = false
+        menu.addItem(last)
+        guard pushkin.installed else { return }
+        menu.addItem(.separator())
+        let listen = NSMenuItem(title: "Listen for \u{201C}Pushkin\u{201D}", action: #selector(togglePushkin), keyEquivalent: "p")
+        listen.keyEquivalentModifierMask = [.control, .option, .command]
+        listen.target = self
+        listen.state = pushkin.muted ? .off : .on
+        menu.addItem(listen)
+        let hour = NSMenuItem(title: "Mute for 1 Hour", action: #selector(mutePushkinHour), keyEquivalent: "")
+        hour.target = self
+        menu.addItem(hour)
+        let log = NSMenuItem(title: "Open Log", action: #selector(openPushkinLog), keyEquivalent: "")
+        log.target = self
+        menu.addItem(log)
+    }
+
+    @objc private func togglePushkin() { pushkin.toggleMute() }
+    @objc private func mutePushkinHour() { pushkin.muteForAnHour() }
+    @objc private func openPushkinLog() { pushkin.openLog() }
 
     @objc private func toggleHistory() {
         Settings.shared.historyEnabled.toggle()
@@ -290,14 +342,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setIcon(_ name: String, tint: NSColor? = nil) {
-        // Between dictations, the menu bar shows that a call is being captured.
-        var name = name
-        var tint = tint
-        if name == "mic" && tint == nil && copilot.capturing {
-            name = "waveform.circle.fill"
-            tint = .systemOrange
+        baseIcon = (name, tint)
+        renderIcon()
+    }
+
+    private func renderIcon() {
+        // Between dictations, the menu bar shows a call being captured, or what Pushkin is doing.
+        var (name, tint) = baseIcon
+        if name == "mic" && tint == nil {
+            if copilot.capturing {
+                name = "waveform.circle.fill"
+                tint = .systemOrange
+            } else if let icon = pushkin.icon {
+                (name, tint) = icon
+            }
         }
+        let flash = pushkin.flashText.map { " " + $0 } ?? ""
         DispatchQueue.main.async {
+            self.statusItem.button?.title = flash
             var image = NSImage(systemSymbolName: name, accessibilityDescription: "Yap")
             if let tint {
                 image = image?.withSymbolConfiguration(.init(paletteColors: [tint]))
@@ -314,6 +376,10 @@ extension AppDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === statsMenu {
             updateStatsMenu(menu)
+            return
+        }
+        if menu === pushkinMenu {
+            updatePushkinMenu(menu)
             return
         }
         guard menu === historyMenu else { return }
