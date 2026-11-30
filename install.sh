@@ -19,7 +19,7 @@ if [[ "$1" == "--uninstall" ]]; then
 fi
 
 [[ -x .venv/bin/python ]] || uv venv -q -p 3.12 .venv
-uv pip install -q -p .venv vosk sounddevice numpy soundfile
+uv pip install -q -p .venv vosk sounddevice numpy soundfile sherpa-onnx==2.0.3
 mkdir -p .models
 for m in vosk-model-small-en-us-0.15 vosk-model-en-us-0.22-lgraph; do
   if [[ ! -d .models/$m ]]; then
@@ -32,15 +32,23 @@ ls ~/.cache/whisper-models/ggml-large-v3-turbo-q5_0.bin "$HOME/Library/Applicati
   curl -sSL -o ~/.cache/whisper-models/ggml-large-v3-turbo-q5_0.bin \
     https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
 }
+# Talk-back voice: Kokoro on device, plus the merged lexicon it reads words from.
+K=kokoro-int8-multi-lang-v1_0
+if [[ ! -f .models/$K/model.int8.onnx ]]; then
+  curl -sSL -o .models/$K.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$K.tar.bz2
+  (cd .models && tar xjf $K.tar.bz2 && rm $K.tar.bz2)
+fi
+[[ -f .models/$K/lexicon-pushkin.sqlite ]] || .venv/bin/python tools/build_lexicon.py
 [[ -f assets/go.wav ]] || python3 tools/make_cues.py
 
 # Runtime outside ~/Documents (a protected folder: reading it would make macOS ask the owner).
 RT="$HOME/Library/Application Support/PushkinVoice/runtime"
 mkdir -p "$RT"
-rsync -a --delete engine assets "$RT/"
+rsync -a --delete --exclude __pycache__ engine assets bin "$RT/"
 rsync -a .models/vosk-model-small-en-us-0.15 .models/vosk-model-en-us-0.22-lgraph "$RT/.models/"
+rsync -a --exclude 'lexicon-*.txt' --exclude '*-zh.*' --exclude '*.tmp' .models/$K "$RT/.models/"
 [[ -x "$RT/.venv/bin/python" ]] || uv venv -q -p 3.12 "$RT/.venv"
-uv pip install -q -p "$RT/.venv" vosk sounddevice numpy
+uv pip install -q -p "$RT/.venv" vosk sounddevice numpy sherpa-onnx==2.0.3
 THREAD=$(ls -t "$ROOT"/../memory/door/*/thread 2>/dev/null | head -1 | xargs cat 2>/dev/null)
 printf '{"thread": "%s"}\n' "$THREAD" > "$RT/config.json"
 

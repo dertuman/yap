@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Talk-back: which replies Pushkin reads aloud, the short version it reads, and the voice.
+
+Pushkin speaks only when the owner's voice message was a question or asked for it ("tell me",
+"read it", "say it"), or for an urgent item put in the spool by `bin/pushkin-say --urgent`. Never
+for routine acks or worker results. Modes: off, questions (default), all.
+
+The spoken version is the first 1 to 3 sentences of the reply, with markdown, code, links, paths,
+ids and hashes taken out. The voice is Kokoro (82M, on device, sherpa-onnx), played on the default
+output so the system volume, mute and the owner's routing apply as to any sound.
+
+  talkback.py speak [--sid 3] [--speed 1.0] [--out DIR] < text     speak (or write WAVs to DIR)
+  talkback.py speak --control                                      as the engine runs it (see read_control)
+  talkback.py summary < reply                                      print the spoken version
+  talkback.py wants "<message>"                                    question / asked / -
+Speak prints JSON lines: {"event": "sentence", "i": n, "text": ...} then {"event": "spoken"}.
+"""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+KOKORO = ROOT / ".models/kokoro-int8-multi-lang-v1_0"
+LEXICON_DB = KOKORO / "lexicon-pushkin.sqlite"
+MODES = ("off", "questions", "all")
+# Kokoro v1.0 speakers offered in Yap's menu (sid, name). Heart is the model's best-rated voice.
+VOICES = [(3, "Heart"), (2, "Bella"), (16, "Michael"), (14, "Fenrir"), (21, "Emma (British)"), (26, "George (British)")]
+DEFAULT_VOICE = 3
+
+# ---------------------------------------------------------------- when to speak
+ASKED_RE = re.compile(
+    r"\b(?:tell me|let me know|read (?:it|that|this|them|me|out|back)|say (?:it|that)|"
+    r"(?:say|answer|reply|read)(?: it| that)? (?:out loud|aloud)|talk back|speak (?:it|up)|"
+    r"(?:can|could|would) you (?:tell|read|say)|what do you think)\b", re.I)
+WH = r"(?:what|what's|whats|why|how|how's|when|where|where's|who|who's|which|whose|whom)"
+AUX = r"(?:is|are|was|were|do|does|did|have|has|had|can|could|will|would|should|shall|may|might|am|isn't|aren't|" \
+      r"didn't|doesn't|don't|wasn't|haven't|hasn't|won't|wouldn't|shouldn't|can't|couldn't)"
+LEAD_RE = re.compile(r"^(?:(?:pushkin|hey|ok|okay|so|and|also|oh|right|quick question|one question)[,.!]?\s+)+", re.I)
+WH_START_RE = re.compile(rf"^{WH}\b", re.I)
+AUX_START_RE = re.compile(rf"^{AUX}\s+(?:it|there|the|this|that|these|those|we|they|he|she|i|my|our|any|anything|"
+                          rf"everything|anyone|someone|something|all|you)\b", re.I)
+# "Could you make the button blue" is a request, not a question, unless it asks to find something out.
+REQUEST_RE = re.compile(r"^(?:can|could|would|will) you (?:please )?(\w+)", re.I)
+FIND_OUT = {"check", "see", "find", "look", "tell", "confirm", "verify", "explain", "remind", "say", "read",
+            "summarise", "summarize", "recap", "think", "know", "remember", "guess"}
+EMBEDDED_RE = re.compile(rf"\b(?:i wonder|i'm wondering|do you know|any idea|wondering) (?:if|whether|{WH})\b", re.I)
+
+
+def wants_reply(text):
+    """'asked', 'question' or None for the owner's (cleaned) voice message."""
+    t = text.strip()
+    if ASKED_RE.search(t):
+        return "asked"
+    sentences = [LEAD_RE.sub("", s.strip()) for s in re.split(r"(?<=[.!?])\s+", t) if s.strip()]
+    for s in sentences:
+        m = REQUEST_RE.match(s)
+        if m:
+            if m.group(1).lower() in FIND_OUT:
+                return "question"
+            continue  # a polite request, whatever its punctuation
+        if s.endswith("?") or WH_START_RE.match(s) or AUX_START_RE.match(s) or EMBEDDED_RE.search(s):
+            return "question"
+    return None
+
+
+# ---------------------------------------------------------------- what to say
+CODE_BLOCK_RE = re.compile(r"```.*?(?:```|$)", re.S)
+LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+URL_RE = re.compile(r"(?:https?|t3-thread|file|ftp)://\S+|\bwww\.\S+|\blocalhost:\d+\S*", re.I)
+PATH_RE = re.compile(r"(?:~|\.{1,2})?/[\w.@%+-]+(?:/[\w.@%+-]*)+/?(?::\d+)?|\b[\w.-]+/[\w./-]+|\b[\w-]+\.(?:py|ts|tsx|js|jsx|"
+                     r"swift|md|json|sh|txt|wav|png|plist|yml|yaml|toml|sql|html|css|log|jsonl)\b(?::\d+)?", re.I)
+UUID_RE = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
+HASH_RE = re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b", re.I)
+ID_RE = re.compile(r"\b[\w-]+(?::[\w%-]+){2,}\b|\b[a-z]+(?:_[a-z0-9]+)+\b|\b[a-z]+[A-Z]\w*\(\)")
+INLINE_CODE_RE = re.compile(r"`([^`]*)`")
+SPOKEN_CHARS = 320
+SCRAP_LABELS = {"commit", "run", "id", "pr", "see", "thread", "card", "file", "at", "in", "hash", "sha", "branch",
+                "link", "here", "log", "logs", "path"}
+
+
+def _inline(m):
+    s = m.group(1).strip()
+    # Keep a short plain word or two (a button name), drop anything that looks like code.
+    return s if re.fullmatch(r"[A-Za-z][A-Za-z' ]{0,30}", s) else ""
+
+
+def strip_markup(reply):
+    t = CODE_BLOCK_RE.sub(" ", reply)
+    t = LINK_RE.sub(lambda m: m.group(1).removeprefix("card: "), t)
+    t = INLINE_CODE_RE.sub(_inline, t)
+    t = URL_RE.sub("", t)
+    t = UUID_RE.sub("", t)
+    t = PATH_RE.sub("", t)
+    t = ID_RE.sub("", t)
+    t = HASH_RE.sub("", t)
+    lines = []
+    for line in t.splitlines():
+        line = line.strip()
+        if not line or set(line) <= set("|-: ") or line.startswith(("|", "#")) or \
+                re.fullmatch(r"\*\*[^*]+\*\*:?|__[^_]+__:?", line):
+            continue  # tables, headings and bold-only labels are layout, not something to say
+        line = re.sub(r"^(?:>\s*|[-*+]\s+|\d+[.)]\s+)", "", line)
+        line = re.sub(r"^\**TL;?DR:?\**:?\s*", "", line, flags=re.I)
+        line = re.sub(r"\*\*|__|(?<!\w)[*_](?=\S)|(?<=\S)[*_](?!\w)", "", line)
+        if line and line[-1] not in ".!?:":
+            line += "."
+        lines.append(line)
+    t = "\n".join(lines)
+    # parentheses left holding only scraps ("(commit, )", "(run )") go entirely
+    t = re.sub(r"\(([^()]*)\)", lambda m: "" if len(re.findall(r"[A-Za-z]{2,}", m.group(1))) <= 1 and (
+        not m.group(1).strip() or re.search(r"[,;:]", m.group(1)) or
+        m.group(1).strip().lower() in SCRAP_LABELS) else m.group(0), t)
+    t = re.sub(r"\[\s*\]", "", t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+    t = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", t)
+    # "ready to preview at and ..." after a link went: drop the dangling preposition too
+    t = re.sub(r"\b(?:at|in|see|from|to|on|under|into)\s+(?=(?:and|but|so)\b|[.,;:])", "", t)
+    t = re.sub(r"[ \t]+", " ", t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+    return t.strip()
+
+
+def sentences_of(text):
+    text = re.sub(r"\b(e\.g|i\.e|etc|vs|approx)\.", lambda m: m.group(1).replace(".", ""), text, flags=re.I)
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"“(])|\n", text) if re.search(r"\w", s)]
+
+
+def spoken_summary(reply, max_sentences=3, max_chars=SPOKEN_CHARS):
+    out = []
+    for s in sentences_of(strip_markup(reply)):
+        s = re.sub(r"\s*\b(?:and|or|but|with|at|in|see|to)\s*([.!?:]?)$", r"\1", s)  # cut off by a removed path
+        s = s.rstrip(":") + ("" if s[-1:] in ".!?" else ".")
+        if len(re.findall(r"[A-Za-z]{2,}", s)) < 3 and not re.match(r"(?i)(yes|no|done|ok|okay|nope|yep|sure)\b", s):
+            continue  # a scrap left after the paths and ids went
+        if out and (len(out) >= max_sentences or len(" ".join(out)) + len(s) > max_chars):
+            break
+        if not out and len(s) > max_chars:  # one long sentence: cut at a clause boundary
+            cut = max(s.rfind(", ", 0, max_chars), s.rfind("; ", 0, max_chars), s.rfind(" and ", 0, max_chars))
+            s = (s[:cut] if cut > 80 else s[:max_chars].rsplit(" ", 1)[0]) + "."
+        out.append(s)
+    return " ".join(out)
+
+
+# ---------------------------------------------------------------- how to say it
+ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen " \
+       "seventeen eighteen nineteen".split()
+TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+MONTHS = {"jan": "January", "feb": "February", "mar": "March", "apr": "April", "jun": "June", "jul": "July",
+          "aug": "August", "sep": "September", "sept": "September", "oct": "October", "nov": "November",
+          "dec": "December"}
+ORD = {"one": "first", "two": "second", "three": "third", "five": "fifth", "eight": "eighth", "nine": "ninth",
+       "twelve": "twelfth"}
+
+
+def num_words(n):
+    if n < 20:
+        return ONES[n]
+    if n < 100:
+        return TENS[n // 10] + ("" if n % 10 == 0 else " " + ONES[n % 10])
+    for size, name in ((10 ** 9, "billion"), (10 ** 6, "million"), (1000, "thousand"), (100, "hundred")):
+        if n >= size:
+            rest = n % size
+            return num_words(n // size) + " " + name + ("" if not rest else (" and " if rest < 100 and
+                                                                               size == 100 else " ") + num_words(rest))
+    return str(n)
+
+
+def ordinal(n):
+    w = num_words(n).split()
+    last = w[-1]
+    w[-1] = ORD.get(last) or (last[:-1] + "ieth" if last.endswith("y") else last + "th")
+    return " ".join(w)
+
+
+def say_number(s):
+    s = s.replace(",", "")
+    if "." in s:
+        whole, frac = s.split(".", 1)
+        return (num_words(int(whole)) if whole else "zero") + " point " + " ".join(ONES[int(d)] for d in frac)
+    n = int(s)
+    if len(s) == 4 and 1100 <= n <= 2099 and n % 100:  # a year
+        return num_words(n // 100) + (" oh " if n % 100 < 10 else " ") + num_words(n % 100)
+    return num_words(n) if n < 10 ** 12 else " ".join(ONES[int(d)] for d in s)
+
+
+def normalize(text):
+    t = text.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+    t = re.sub(r"\b(\d+)\.(\d+)\.(\d+)\b", lambda m: " point ".join(say_number(x) for x in m.groups()), t)
+    t = re.sub(r"\$(\d+(?:,\d{3})*(?:\.\d+)?)(?:\s*([kKmM])\b)?",
+               lambda m: say_number(m.group(1)) + {"k": " thousand", "m": " million"}.get((m.group(2) or "").lower(), "")
+               + " dollars", t)
+    t = re.sub(r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*%", lambda m: say_number(m.group(1)) + " percent", t)
+    t = re.sub(r"\b(\d{1,2}):(\d{2})\b", lambda m: num_words(int(m.group(1))) + " " +
+               ("o'clock" if m.group(2) == "00" else ("oh " if m.group(2)[0] == "0" else "") + num_words(int(m.group(2)))), t)
+    t = re.sub(r"\b(\d+)(?:st|nd|rd|th)\b", lambda m: ordinal(int(m.group(1))), t)
+    t = re.sub(r"\b(\d+)\s*(?:x|×)\b", lambda m: say_number(m.group(1)) + " times", t)
+    t = re.sub(r"\b(\d+(?:,\d{3})*(?:\.\d+)?)([kK])\b", lambda m: say_number(m.group(1)) + " thousand", t)
+    t = re.sub(r"\d+(?:,\d{3})*(?:\.\d+)?", lambda m: " " + say_number(m.group(0)) + " ", t)
+    t = re.sub(r"\b(" + "|".join(MONTHS) + r")\b\.?", lambda m: MONTHS[m.group(1).lower()], t, flags=re.I)
+    t = t.replace("&", " and ").replace("+", " plus ").replace("=", " equals ").replace("@", " at ")
+    t = re.sub(r"\s*[—–·•]\s*|\s+-\s+", ", ", t)
+    t = re.sub(r"(?<=\w)[-/](?=\w)", " ", t)
+    t = re.sub(r"\s*\(([^()]*)\)\s*", r", \1, ", t)  # an aside is a pause either side
+    t = re.sub(r"[\"()\[\]{}<>#*_`~|\\^]", " ", t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+    t = re.sub(r",\s*(?=[,.;:!?])", "", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+LETTERS = {"a": "ˈ A", "b": "b ˈ i", "c": "s ˈ i", "d": "d ˈ i", "e": "ˈ i", "f": "ˈ ɛ f", "g": "ʤ ˈ i",
+           "h": "ˈ A ʧ", "i": "ˈ I", "j": "ʤ ˈ A", "k": "k ˈ A", "l": "ˈ ɛ l", "m": "ˈ ɛ m", "n": "ˈ ɛ n",
+           "o": "ˈ O", "p": "p ˈ i", "q": "k j ˈ u", "r": "ˈ ɑ ɹ", "s": "ˈ ɛ s", "t": "t ˈ i", "u": "j ˈ u",
+           "v": "v ˈ i", "w": "d ˈ ʌ b ᵊ l j u", "x": "ˈ ɛ k s", "y": "w ˈ I", "z": "z ˈ i"}
+FUNCTION_WORDS = {"a": "ə", "the": "ð ə", "to": "t ə", "of": "ə v", "an": "ə n"}
+
+
+class Lexicon:
+    """Word -> Kokoro phones from the prebuilt SQLite lexicon, with fallbacks for unknown words."""
+
+    def __init__(self, db=LEXICON_DB):
+        self.db = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+
+    def get(self, w):
+        row = self.db.execute("SELECT p FROM lex WHERE w = ?", (w,)).fetchone()
+        return row[0] if row else None
+
+    def phones(self, word):
+        w = word.lower().strip("'")
+        if not w:
+            return None
+        if w in FUNCTION_WORDS:
+            return FUNCTION_WORDS[w]
+        p = self.get(w)
+        if p:
+            return p
+        m = re.fullmatch(r"(.+?)('s|s'|'ll|'re|'ve|'d|n't|'m)", w)
+        if m:
+            base = self.phones(m.group(1))
+            if base:
+                last = base.split()[-1]
+                tail = {"'ll": "l", "'re": "ɹ", "'ve": "v", "'d": "d", "n't": "ᵊ n t", "'m": "m"}.get(m.group(2))
+                if tail is None:  # 's: same sound as a plural
+                    tail = "ɪ z" if last in ("s", "z", "ʃ", "ʒ", "ʧ", "ʤ") else "s" if last in "ptkfθ" else "z"
+                return base + " " + tail
+        if re.fullmatch(r"[A-Z]{2,5}s?", word):  # acronym: spell it (APK, GPT, PRs)
+            return " ".join(LETTERS[c] for c in w.rstrip("s") if c in LETTERS) + (" z" if word.endswith("s") else "")
+        parts = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", word)  # camelCase / iPhone / macOS
+        if len(parts) > 1:
+            ps = [self.phones(x) for x in parts]
+            if all(ps):
+                return " ".join(ps)
+        return self.split(w) or " ".join(LETTERS[c] for c in w if c in LETTERS)
+
+    def split(self, w, depth=0):
+        """Unknown word as known pieces, longest first (Envisat -> en visat ...). None if it can't."""
+        if depth > 4 or len(w) < 2:
+            return None
+        for i in range(len(w), 1, -1):
+            head = self.get(w[:i])
+            if head and (i == len(w) or len(w) - i >= 2):
+                if i == len(w):
+                    return head
+                rest = self.split(w[i:], depth + 1)
+                if rest:
+                    return head + " " + rest
+        return None
+
+
+class Voice:
+    """Kokoro through sherpa-onnx. Loads per utterance with a lexicon of just its words: the full
+    one costs 1 GB resident, this costs about 550 MB for the few seconds of speaking, then nothing."""
+
+    def __init__(self, sid=DEFAULT_VOICE, speed=1.0):
+        self.sid, self.speed = sid, speed
+        self.lex = Lexicon()
+
+    def build(self, text):
+        import sherpa_onnx
+        words = set(re.findall(r"[A-Za-z][A-Za-z']*", text))
+        entries = {}
+        for w in words:
+            p = self.lex.phones(w)
+            if p:
+                entries[w.lower()] = p
+        fd, path = tempfile.mkstemp(prefix="pushkin-lex-", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("".join(f"{w} {p}\n" for w, p in entries.items()))
+        d = KOKORO
+        cfg = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
+            kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
+                model=str(d / "model.int8.onnx"), voices=str(d / "voices.bin"), tokens=str(d / "tokens.txt"),
+                data_dir=str(d / "espeak-ng-data"), dict_dir=str(d / "dict"), lexicon=path, lang="en-us"),
+            num_threads=4))
+        try:
+            return sherpa_onnx.OfflineTts(cfg)
+        finally:
+            os.unlink(path)
+
+    def render(self, tts, sentence):
+        import numpy as np
+        a = tts.generate(sentence, sid=self.sid, speed=self.speed)
+        x = np.asarray(a.samples, dtype=np.float32)
+        if len(x):
+            x *= 0.7 / max(1e-4, float(np.abs(x).max()))  # peak -3 dBFS, like any normal sound
+        return x, a.sample_rate
+
+
+def write_wav(path, x, rate):
+    import wave
+    import numpy as np
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        w.writeframes((np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes())
+
+
+def envelope(x, rate, step=0.1):
+    """RMS loudness per 100 ms: the engine compares the mic against it to tell its own voice
+    coming back from the speakers apart from the owner talking over it."""
+    import numpy as np
+    n = int(rate * step)
+    frames = len(x) // n + (1 if len(x) % n else 0)
+    return [round(float(np.sqrt(np.mean(np.square(x[i * n:(i + 1) * n])))), 4) for i in range(frames)]
+
+
+def emit(**obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+# Set by the engine over stdin (`pause`, `resume`, `stop` lines after the text) while speaking.
+control = {"paused": False, "stopped": False, "last": False}
+
+
+def read_control():
+    for line in sys.stdin:
+        cmd = line.strip()
+        if cmd == "pause":
+            control["paused"] = True
+        elif cmd == "resume":
+            control["paused"] = False
+        elif cmd == "stop":
+            control["stopped"] = True
+    control["stopped"] = True  # the engine went away
+
+
+def speak(text, sid, speed, out_dir=None):
+    """Render sentence by sentence, playing each while the next renders."""
+    voice = Voice(sid, speed)
+    parts = [normalize(s) for s in sentences_of(text)] or [normalize(text)]
+    parts = [p for p in parts if re.search(r"[A-Za-z]", p)]
+    t0 = time.time()
+    tts = voice.build(" ".join(parts))
+    if out_dir:
+        for i, s in enumerate(parts):
+            x, rate = voice.render(tts, s)
+            write_wav(Path(out_dir) / f"s{i}.wav", x, rate)
+            emit(event="sentence", i=i, text=s, at=round(time.time() - t0, 2), dur=round(len(x) / rate, 2),
+                 env=envelope(x, rate), lead=0.0)
+        emit(event="spoken", sentences=len(parts), took=round(time.time() - t0, 2))
+        return
+    # Played in-process through one callback stream: each sentence's start time is known to within
+    # the stream latency (afplay's start-up delay varied by up to a second, which threw off the
+    # engine's echo model), and a pause outputs real silence (a frozen player makes some devices,
+    # BlackHole among them, loop their last buffer).
+    import queue
+    import threading
+    from collections import deque
+    import numpy as np
+    import sounddevice as sd
+    pending, events, finished = deque(), queue.Queue(), threading.Event()
+    cur = {"x": None, "pos": 0}
+
+    def callback(out, frames, time_info, status):
+        out.fill(0)
+        if control["paused"] or control["stopped"]:
+            return
+        n = 0
+        while n < frames:
+            if cur["x"] is None:
+                if not pending:
+                    if control["last"]:
+                        finished.set()
+                    return
+                cur["x"], cur["pos"] = pending.popleft(), 0
+                events.put((cur["x"][1], time.time() + float(stream.latency) + n / rate))
+            x = cur["x"][0]
+            take = min(frames - n, len(x) - cur["pos"])
+            out[n:n + take, 0] = x[cur["pos"]:cur["pos"] + take]
+            n += take
+            cur["pos"] += take
+            if cur["pos"] >= len(x):
+                cur["x"] = None
+
+    def emitter():
+        while (item := events.get()) is not None:
+            (i, s, dur, env), heard_at = item
+            emit(event="sentence", i=i, text=s, at=round(time.time() - t0, 2), dur=dur, env=env,
+                 lead=round(max(0.0, heard_at - time.time()), 3))
+
+    stream, rate = None, 24000
+    threading.Thread(target=emitter, daemon=True).start()
+    try:
+        for i, s in enumerate(parts):
+            if control["stopped"]:
+                break
+            x, rate = voice.render(tts, s)
+            if stream is None:
+                stream = sd.OutputStream(samplerate=rate, channels=1, dtype="float32", callback=callback)
+                stream.start()
+            pending.append(((np.asarray(x, dtype=np.float32)), (i, s, round(len(x) / rate, 2), envelope(x, rate))))
+        control["last"] = True
+        while stream is not None and not finished.wait(0.05) and not control["stopped"]:
+            pass
+        if stream is not None and not control["stopped"]:
+            time.sleep(float(stream.latency) + 0.05)
+    finally:
+        if stream is not None:
+            stream.close()
+        events.put(None)
+    emit(event="spoken", sentences=len(parts), took=round(time.time() - t0, 2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sp = sub.add_parser("speak")
+    sp.add_argument("--sid", type=int, default=DEFAULT_VOICE)
+    sp.add_argument("--speed", type=float, default=1.0)
+    sp.add_argument("--out", help="write s0.wav, s1.wav ... here instead of playing")
+    sp.add_argument("--control", action="store_true",
+                    help="stdin: the text as one JSON string line, then pause / resume / stop lines")
+    sub.add_parser("summary")
+    wp = sub.add_parser("wants")
+    wp.add_argument("text")
+    args = ap.parse_args()
+    if args.cmd == "speak":
+        if args.control:
+            text = json.loads(sys.stdin.readline())
+            import threading
+            threading.Thread(target=read_control, daemon=True).start()
+        else:
+            text = sys.stdin.read().strip()
+        speak(text, args.sid, args.speed, args.out)
+    elif args.cmd == "summary":
+        print(spoken_summary(sys.stdin.read()))
+    else:
+        print(wants_reply(args.text) or "-")
+
+
+if __name__ == "__main__":
+    main()

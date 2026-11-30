@@ -26,6 +26,20 @@ Yap hosts the engine (one app owns the mic). Yap sends `hold dictation` / `relea
 not wake it. A hold during a recording drops that instruction. Inside Yap the engine uses Yap's
 always-loaded whisper-server (port 8767, `PUSHKIN_WHISPER_EXTERNAL=1`) instead of its own.
 
+Talk-back (Yap: Pushkin > Talk Back, `--talkback`, `talkback off|questions|all` on stdin). In
+"Questions Only" (default) the door's reply is read aloud only when the voice message was a
+question or asked for it ("tell me", "read it back", "what do you think"); "Everything" reads every
+reply; routine Stop-hook acks never. The engine polls the door thread locally (`t3 thread show`, no
+model cost) for the run its message started and speaks the first 1-3 sentences, with paths, ids,
+URLs and markdown taken out (`engine/talkback.py summary`). Voice: Kokoro on device (sherpa-onnx,
+`--voice`, six voices in the menu), played in-process on the default output, so system volume
+and routing apply. While it speaks wake is held, and saying "stop", "quiet", "shh" or "enough"
+stops it with the cancel cue: a burst louder than its own echo pauses it, whisper reads the burst,
+anything else resumes. Said about as loud as the speakers it may be missed (loudness is the only
+cue); dictation, mute and Pushkin > Stop Speaking also stop it. `bin/pushkin-say [--urgent] text`
+queues an unprompted line: urgent ones are read in Questions Only, others only in Everything.
+`tools/build_lexicon.py` builds the pronunciation lexicon (US + inflections + British + names).
+
 Menu-bar ear icon. Ctrl-Option-Cmd-P or the menu mutes (the microphone closes). An instruction that is
 only "cancel", "never mind" or "scratch that" is dropped too. Log: ~/Library/Logs/PushkinVoice.log (no transcripts).
 
@@ -33,5 +47,6 @@ Tests: `tests/make_corpus.py` (40 say clips), `tests/run_corpus.py` (file mode),
 `tests/loop_test.py` (live via BlackHole), `tests/hold_test.py` (Yap interlock, file mode, `--control`
 drops the holds to show the clips do wake), `tests/yap_live_test.py` (the installed Yap: trigger key
 posted for real, speech into BlackHole, restores Yap after), `tests/tv_sweep.py`, `tests/abort_phrases.py`
-(discard phrase accuracy), `tests/endpoint_test.py` (discard + pauses end to end, auto-send on), `tests/autosend_test.py` (auto-send off vs on), `tests/demo.sh` (records a demo
+(discard phrase accuracy), `tests/endpoint_test.py` (discard + pauses end to end, auto-send on), `tests/autosend_test.py` (auto-send off vs on), `tests/talkback_test.py` (when to speak, the spoken
+summary, reply delivery end to end, stop over the echo), `tests/demo.sh` (records a demo
 with the installed app and sends one real message). Numbers and research: REPORT.md.

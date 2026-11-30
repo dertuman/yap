@@ -10,7 +10,14 @@ of ring buffer plus the current instruction) and is dropped after transcription.
 
 Events go to stdout as JSON lines ({"state": ...} / {"event": ...}) for the host app (Yap).
 Commands come on stdin, one per line: mute, unmute, toggle, quit, cues normal|quiet|off,
-hold <who>, release <who>, autosend on|off.
+hold <who>, release <who>, autosend on|off, talkback off|questions|all, voice <sid>, stop, say <text>.
+
+Talk-back (engine/talkback.py): when the owner's message was a question or asked to be told
+("tell me", "read it"), Pushkin waits for the door thread's reply and reads its first 1 to 3
+sentences aloud with an on-device voice. --talkback all reads every reply to a voice message,
+off none. Urgent items from `bin/pushkin-say --urgent` are read in questions and all. While it
+speaks the engine holds itself ("speech"), so its own voice can never wake it; "stop", "shh",
+"quiet" or "Pushkin" said over it stops it (cancel cue), so does dictating, a call or mute.
 
 Auto-send (off by default, the owner's choice): a pause never ends a message. It ends on the end
 word, a discard phrase, mute, or --long-silence (120 s) of quiet, announced by the "closing" cue
@@ -40,6 +47,8 @@ from collections import deque
 from pathlib import Path
 
 import numpy as np
+
+import talkback
 
 ROOT = Path(__file__).resolve().parent.parent
 RATE = 16000
@@ -390,10 +399,47 @@ class Whisper:
                 time.sleep(0.15)
 
 
+# The door's own housekeeping after a turn (Stop-hook memory notes) is not the answer.
+ROUTINE_REPLY_RE = re.compile(r"^(?:nothing (?:new )?to record|recorded\b|memory (?:saved|recorded|updated)|"
+                              r"saved (?:to )?memory|no memory)", re.I)
+
+
 class Deliver:
     def __init__(self, dry_run=None):
         self.dry_run = dry_run
         self.outbox = SUPPORT / "outbox.jsonl"
+
+    def await_reply(self, text, timeout, stop=lambda: False):
+        """The door's reply to the message `text` was sent as, or None. Polls the thread's local
+        state (no model calls): finds the message, its run, waits for the run to finish (or to
+        ask the owner something), then takes the run's last real assistant message."""
+        msg = f"Voice: {text}"
+        thread = door_thread()
+        if not thread:
+            return None
+        end, run = time.time() + timeout, None
+        while time.time() < end and not stop():
+            time.sleep(2.0)
+            try:
+                out = subprocess.run([T3_BIN, "thread", "show", "--json", "--messages", "40", thread],
+                                     capture_output=True, text=True, timeout=30)
+                j = json.loads(out.stdout)
+            except Exception as e:
+                log(f"talkback: thread show failed: {e}")
+                continue
+            msgs, th = j.get("messages") or [], j.get("thread") or {}
+            if run is None:
+                mine = [m for m in msgs if m.get("role") == "user" and (m.get("text") or "").strip() == msg.strip()]
+                run = mine[-1].get("runId") if mine else None
+                if run is None:
+                    continue  # not picked up yet (the door is busy with an earlier turn)
+            active = th.get("activeRunId") == run
+            if active and not th.get("pendingRequestCount"):
+                continue
+            replies = [m.get("text") or "" for m in msgs if m.get("role") == "assistant" and m.get("runId") == run]
+            replies = [r for r in replies if r.strip() and not ROUTINE_REPLY_RE.match(r.strip())]
+            return replies[-1] if replies else None
+        return None
 
     def send(self, text):
         msg = f"Voice: {text}"
@@ -438,6 +484,9 @@ class Engine:
         self.cues = Cues(device=args.cue_device, enabled=not args.no_cues)
         self.whisper = Whisper()
         self.deliver = Deliver(args.dry_run)
+        self.talkback = args.talkback
+        self.voice = args.voice
+        self.talker = Talker(self)
         self.q = queue.Queue()
         self.muted = False
         self.running = True
@@ -493,6 +542,7 @@ class Engine:
         if self.args.file:
             return
         if muted:
+            self.talker.stop("muted", cue=False)
             self.close_mic()
             self.set_state("muted")
         else:
@@ -518,6 +568,18 @@ class Engine:
                 emit(event="notice", log=f"auto-send {'on' if self.auto_send else 'off'}")
             elif c.startswith("cues "):
                 self.cues.set_level(c.split()[1])
+            elif c.startswith("talkback ") and c.split()[1] in talkback.MODES:
+                self.talkback = c.split()[1]
+                if self.talkback == "off":
+                    self.talker.stop("talk-back off", cue=False)
+                emit(event="notice", log=f"talk-back {self.talkback}")
+            elif c.startswith("voice ") and c.split()[1].isdigit():
+                self.voice = int(c.split()[1])
+                emit(event="notice", log=f"voice {self.voice}")
+            elif c == "stop":
+                self.talker.stop("stop speaking")
+            elif c.startswith("say "):
+                self.talker.submit(line.strip()[4:], "say", summarize=False)
             elif c == "quit":
                 self.running = False
                 break
@@ -529,6 +591,9 @@ class Engine:
     def hold(self, who, at=None):
         with self.hold_lock:
             self.holds.setdefault(who, time.time() if at is None else at)
+        if who != "speech":
+            # The owner started dictating or a call is being captured: never talk over that.
+            self.talker.stop(f"{who} started", cue=False)
         emit(event="hold", who=who)
 
     def release(self, who, at=None):
@@ -572,6 +637,8 @@ class Engine:
     # ---- main loop ----
     def run(self):
         threading.Thread(target=self.commands, daemon=True).start()
+        if not self.args.file:
+            threading.Thread(target=self.spool_loop, daemon=True).start()
         last_housekeeping = time.time()
         source = self.chunks()
         for t, chunk in source:
@@ -580,6 +647,8 @@ class Engine:
             self.pos += len(chunk)
             if self.muted:
                 continue
+            if self.talker.proc:
+                self.talker.listen(t, chunk)  # the owner talking over it; wake stays held
             if self.held_at(t):
                 # Dictation (or a call) owns this audio: nothing of it may reach the detector.
                 if not self.was_held:
@@ -604,8 +673,44 @@ class Engine:
                 last_housekeeping = time.time()
                 self.whisper.maybe_stop()
                 threading.Thread(target=self.deliver.retry_outbox, daemon=True).start()
+        if self.args.file:
+            self.talker.drain(self.args.reply_timeout + 60)
+        self.talker.stop("quit", cue=False)
         self.close_mic()
         self.whisper.stop()
+
+    def free(self):
+        """Nothing else owns the moment: not recording, not dictating, no call, not muted."""
+        with self.hold_lock:
+            others = [w for w in self.holds if w != "speech"]
+        return not self.muted and not others and self.state in ("listening", "paused")
+
+    def spool_loop(self):
+        """Items from bin/pushkin-say: urgent ones are read in questions and all, the rest in all."""
+        path = self.args.spool
+        while self.running:
+            time.sleep(1.0)
+            if not path.exists():
+                continue
+            taken = path.with_suffix(".reading")
+            try:
+                path.rename(taken)
+                lines = taken.read_text().splitlines()
+                taken.unlink()
+            except OSError:
+                continue
+            for line in lines:
+                try:
+                    it = json.loads(line)
+                except ValueError:
+                    continue
+                urgent = bool(it.get("urgent"))
+                if time.time() - float(it.get("t", 0)) > 600:
+                    emit(event="notice", log="talk-back: spool item too old, not read")
+                elif self.talkback == "all" or (self.talkback == "questions" and urgent):
+                    self.talker.submit(it.get("text", ""), "urgent" if urgent else "spool")
+                else:
+                    emit(event="notice", log=f"talk-back {self.talkback}: spool item not read")
 
     def health(self, chunk):
         """Every 30 s log the loudest 100 ms (a level, never audio). All-zero input for 15 s
@@ -832,10 +937,292 @@ class Engine:
             emit(event="error", error=f"delivery failed, kept in outbox: {err}", text=text)
             return
         self.cues.play("sent")
+        why = None if self.talkback == "off" else talkback.wants_reply(text) or \
+            ("all" if self.talkback == "all" else None)
         emit(event="sent", text=text, raw=raw, reason=end_reason, wake_at=round(wake_pos, 2),
              end_at=round(self.pos / RATE, 2), endpoint_to_text=round(t_text - t_end, 2),
-             text_to_sent=round(t_sent - t_text, 2), wake_to_sent=round(t_sent - t_wake, 2))
+             text_to_sent=round(t_sent - t_text, 2), wake_to_sent=round(t_sent - t_wake, 2),
+             talkback=why)
+        if why and not self.args.dry_run:
+            self.talker.await_reply(text, why)
 
+
+class Talker:
+    """Reads replies aloud, one at a time, never over the owner.
+
+    The voice runs in its own process (engine/talkback.py speak), so the model's memory is
+    only taken while speaking and stopping is a kill. While it runs the engine holds itself
+    ("speech", plus --hold-tail after), so its own voice can never wake it, and listens for
+    the owner talking over it (barge-in, below)."""
+
+    def __init__(self, engine):
+        self.e = engine
+        self.lock = threading.Lock()
+        self.queue = []
+        self.proc = None
+        self.text = ""
+        self.waiting = 0  # replies being waited for
+        self.worker = None
+        self.reset_listener()
+
+    # ---- feeding ----
+    def await_reply(self, text, why):
+        emit(event="awaiting", why=why)
+        with self.lock:
+            self.waiting += 1
+
+        def wait():
+            try:
+                reply = self.e.deliver.await_reply(text, self.e.args.reply_timeout,
+                                                   stop=lambda: not self.e.running)
+                if reply is None:
+                    emit(event="notice", log="talk-back: no reply to read")
+                elif self.e.talkback != "off":
+                    self.submit(reply, why)
+            finally:
+                with self.lock:
+                    self.waiting -= 1
+        threading.Thread(target=wait, daemon=True).start()
+
+    def submit(self, reply, why, summarize=True):
+        say = talkback.spoken_summary(reply) if summarize else reply.strip()
+        if not say:
+            emit(event="notice", log="talk-back: reply had nothing speakable")
+            return
+        with self.lock:
+            self.queue.append((time.time(), why, say))
+            del self.queue[:-3]
+            if not (self.worker and self.worker.is_alive()):
+                self.worker = threading.Thread(target=self.work, daemon=True)
+                self.worker.start()
+
+    def drain(self, timeout):
+        end = time.time() + timeout
+        while time.time() < end and (self.waiting or self.queue or self.proc or
+                                     (self.worker and self.worker.is_alive())):
+            time.sleep(0.2)
+
+    # ---- speaking ----
+    def work(self):
+        while True:
+            with self.lock:
+                if not self.queue:
+                    return
+                t, why, say = self.queue.pop(0)
+            # Wait for a free moment (the owner may be mid-message or dictating), but a reply
+            # read out ten minutes late is just noise.
+            while not self.e.free() and time.time() - t < 600:
+                time.sleep(0.3)
+            if time.time() - t >= 600 or self.e.talkback == "off":
+                emit(event="notice", log="talk-back: dropped a stale reply")
+                continue
+            self.speak(say, why)
+
+    def speak(self, say, why):
+        e = self.e
+        self.reset_listener(say)
+        e.hold("speech")
+        emit(event="speaking", why=why, text=say, voice=e.voice)
+        cmd = [sys.executable, str(Path(__file__).with_name("talkback.py")), "speak", "--control", "--sid", str(e.voice)]
+        out_dir = os.environ.get("PUSHKIN_SPEAK_OUT")
+        if out_dir:
+            cmd += ["--out", out_dir]
+        t0 = time.time()
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                         text=True, start_new_session=True)
+            self.proc.stdin.write(json.dumps(say) + "\n")
+            self.proc.stdin.flush()
+            for line in self.proc.stdout:
+                if line.startswith("{"):
+                    ev = json.loads(line)
+                    if ev.get("event") == "sentence":
+                        # heard `lead` (the output stream's latency) after this line
+                        self.sched.append((time.time() + float(ev.get("lead") or 0),
+                                           np.asarray(ev.get("env") or [], dtype=np.float32)))
+                        self.sched = self.sched[-3:]
+                        emit(event="sentence", i=ev["i"], at=ev.get("at"), dur=ev.get("dur"))
+            self.proc.wait()
+        except Exception as ex:
+            emit(event="error", error=f"talk-back voice failed: {ex}")
+        finally:
+            self.proc = None
+            e.release("speech")
+        if self.stopped_by:
+            emit(event="speech-stopped", by=self.stopped_by, after=round(time.time() - t0, 1))
+        else:
+            emit(event="spoken", took=round(time.time() - t0, 1), barge_ins=self.barge_ins)
+
+    def control(self, cmd):
+        """pause / resume / stop the voice: its player outputs silence while paused (freezing the
+        process instead makes some outputs, BlackHole among them, loop their last buffer)."""
+        p = self.proc
+        if p:
+            try:
+                p.stdin.write(cmd + "\n")
+                p.stdin.flush()
+            except (OSError, ValueError):
+                pass
+
+    def stop(self, why, cue=True):
+        if not self.proc:
+            return
+        self.stopped_by = why
+        p = self.proc
+        self.control("stop")  # silence at once
+        threading.Timer(0.5, lambda: p.poll() is None and p.terminate()).start()
+        with self.lock:
+            self.queue.clear()
+        if cue:
+            self.e.cues.play("cancel")
+
+    # ---- barge-in: the owner talking over the voice ----
+    # A recognizer cannot pick "stop" out of the voice's own echo (tried: it either misses it or
+    # stops itself). Instead: the voice's loudness is known frame by frame, so mic energy well
+    # above what the echo can explain is the owner (or a loud room). Then the voice pauses at
+    # once, the audio from just before that moment, now free of the voice, goes to whisper, and
+    # a stop word stops it for good; anything else and it carries on where it paused.
+    STOP_RE = re.compile(r"\b(?:stop\w*|quiet|sh+|shush|hush|enough|silence|cancel|" + PUSHKIN_WORD[3:-1] +
+                         r"|kuskin|pushkin)\b", re.I)
+    NEAR_STOP_RE = re.compile(r"st[aou](?:p|ck|lk|k|b|pped)s?|top|talk|shhh*|quite|enuff", re.I)
+    # Tuned in tests/talkback_test.py part 4: no false stops on the voice's own echo, a few brief
+    # pauses (about 1 in 5 replies, ~1 s), "stop" caught when said 6 dB or more over the echo.
+    BARGE_CHUNKS = 1      # 100 ms of excess energy
+    ECHO_MARGIN = 1.2     # mic this many times louder than the echo can explain
+    GAIN_PCT = 80         # echo gain: this percentile of mic / voice loudness
+    CHECK_MAX = 1.8       # seconds of audio after the pause that whisper reads at most
+    CHECK_QUIET = 0.7     # or until this much quiet once the owner stopped talking
+
+    def reset_listener(self, say=""):
+        self.stopped_by, self.text = None, say
+        self.spoken_words = set(re.findall(r"[a-z]+", say.lower()))
+        self.sched = []                   # (wall time playback starts, loudness per 100 ms)
+        self.ratios = deque(maxlen=80)    # mic / voice loudness while the voice is loud: echo gain
+        self.floor = deque(maxlen=80)     # mic loudness while the voice is silent
+        self.pre = deque(maxlen=4)
+        self.excess = 0
+        self.check = None
+        self.cooldown = 0.0
+        self.barge_ins = 0
+        self.now = 0.0
+        self.hist = deque(maxlen=40)      # (t, mic loudness) for the latency estimate
+        self.frames = 0
+        self.lag = 0.1
+
+    def ref_frame(self, t):
+        """The voice's loudness at playback time t (0 between and after sentences)."""
+        for start, env in reversed(self.sched):
+            i = int((t - start) / 0.1)
+            if 0 <= i < len(env):
+                return float(env[i])
+        return 0.0
+
+    def predicted(self, t):
+        """Loudness the echo can have in the chunk captured over [t - 0.1, t]: the voice played
+        `lag` earlier, smeared by about 200 ms of room."""
+        c = t - 0.05 - self.lag
+        return max(self.ref_frame(c + d) for d in (-0.2, -0.1, 0.0, 0.1))
+
+    def update_lag(self):
+        """Playback plus capture latency, from how the mic's loudness follows the voice's."""
+        h = list(self.hist)
+        lm = np.log(np.array([m for _, m in h]) + 1e-4)
+        best, best_c = self.lag, -2.0
+        for lag in np.arange(0.0, 0.55, 0.05):
+            r = np.array([self.ref_frame(t - 0.05 - lag) for t, _ in h])
+            if (r > 0.02).sum() < 8 or lm.std() < 1e-6:
+                continue
+            c = float(np.corrcoef(lm, np.log(r + 1e-4))[0, 1])
+            if c > best_c:
+                best, best_c = float(lag), c
+        self.lag = best
+
+    def listen(self, t, chunk):
+        x = chunk.astype(np.float32) / 32768
+        m = float(np.sqrt(np.mean(x * x))) + 1e-6
+        self.now = t
+        if self.check is not None:
+            self.collect(t, chunk, m)
+            return
+        self.pre.append(chunk)
+        self.hist.append((t, m))
+        self.frames += 1
+        if self.frames % 5 == 0 and len(self.hist) >= 15:
+            self.update_lag()
+        echo = self.predicted(t)
+        if echo > 0.03:
+            self.ratios.append(m / echo)
+        elif echo < 0.003:
+            self.floor.append(m)
+        if t < self.cooldown:
+            return
+        floor = float(np.median(self.floor)) if self.floor else 0.002
+        if len(self.ratios) < 4:
+            # echo gain not known yet (the first sentence is still rendering): only a burst while
+            # nothing is playing counts
+            loud = echo < 0.003 and m > 4 * floor and m > 0.02
+        else:
+            gain = float(np.percentile(self.ratios, self.GAIN_PCT))
+            loud = m > self.ECHO_MARGIN * gain * echo + 4 * floor and m > 0.012
+        self.excess = self.excess + 1 if loud else 0
+        if self.excess >= self.BARGE_CHUNKS:
+            self.excess = 0
+            self.barge_ins += 1
+            self.control("pause")
+            self.check = {"t": t, "chunks": list(self.pre)[-3:], "quiet": 0, "spoke": True,
+                          "quiet_level": max(6 * floor, 0.008)}
+            gain = float(np.percentile(self.ratios, self.GAIN_PCT)) if self.ratios else 0.0
+            emit(event="barge-in", level=round(m, 4), echo=round(gain * echo, 4), lag=self.lag)
+
+    def collect(self, t, chunk, m):
+        c = self.check
+        if c.get("done"):
+            return
+        c["chunks"].append(chunk)
+        c["quiet"] = c["quiet"] + 1 if m < c["quiet_level"] else 0
+        after = t - c["t"]
+        # The voice is paused: if the mic falls silent at once, the burst was its own echo. The
+        # owner's word goes on past the pause. Resume within 0.3 s, no transcription.
+        if 0.05 < after <= 0.35 and m >= c["quiet_level"]:
+            c["loud_after"] = c.get("loud_after", 0) + 1
+        if 0.3 <= after < 0.4 and not c.get("loud_after"):
+            c["done"] = True
+            self.resume("", quick=True)
+            return
+        if after >= self.CHECK_MAX or (after >= 0.6 and c["quiet"] * CHUNK / RATE >= self.CHECK_QUIET):
+            c["done"] = True
+            self.run_check(np.concatenate(c["chunks"]))
+
+    def run_check(self, pcm):
+        threading.Thread(target=self.decide, args=(pcm,), daemon=True).start()
+
+    def decide(self, pcm):
+        try:
+            heard = self.e.whisper.transcribe(pcm, languages=("en",)).replace("\n", " ").strip()
+        except Exception as ex:
+            heard = ""
+            log(f"talk-back: barge-in check failed: {ex}")
+        # A stop word the voice itself just said may be its own echo in the clip: not counted.
+        hits = [w for w in self.STOP_RE.findall(heard.lower()) if w not in self.spoken_words]
+        # A lone word over the echo is often misheard ("Stalk."): close enough counts when short.
+        words = re.findall(r"[a-z']+", heard.lower())
+        if not hits and 0 < len(words) <= 2 and any(self.NEAR_STOP_RE.fullmatch(w) and w not in self.spoken_words
+                                                    for w in words):
+            hits = words
+        if hits:
+            self.stop(f"heard \"{heard}\"")
+            self.check = None
+        else:
+            self.resume(heard)
+
+    def resume(self, heard, quick=False):
+        emit(event="barge-in-resumed", heard=heard, quick=quick)
+        # the voice lost the paused time: its loudness schedule moves on by as much
+        paused = self.now - self.check["t"]
+        self.sched = [(start + paused, env) for start, env in self.sched]
+        self.cooldown = self.now + 1.0
+        self.check = None
+        self.control("resume")
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -873,7 +1260,19 @@ def main():
                     help="seconds after a hold ends that audio is still ignored")
     ap.add_argument("--hold", action="append", metavar="START-END",
                     help="file mode: treat file seconds START-END as held (dictation), repeatable")
+    ap.add_argument("--talkback", choices=talkback.MODES,
+                    default=os.environ.get("PUSHKIN_TALKBACK") if os.environ.get("PUSHKIN_TALKBACK") in talkback.MODES
+                    else "questions", help="read replies aloud: off, questions (default; and when asked), all")
+    ap.add_argument("--voice", type=int, default=int(os.environ.get("PUSHKIN_VOICE") or talkback.DEFAULT_VOICE),
+                    help="Kokoro speaker id (see talkback.VOICES)")
+    ap.add_argument("--reply-timeout", type=float, default=1800.0, help="seconds to wait for the door's reply")
+    ap.add_argument("--t3-bin", help="t3 CLI to use (tests point this at a fake)")
+    ap.add_argument("--spool", type=Path, default=SUPPORT / "speak.jsonl",
+                    help="bin/pushkin-say writes items to read aloud here")
     args = ap.parse_args()
+    if args.t3_bin:
+        global T3_BIN
+        T3_BIN = args.t3_bin
     # A server left by a killed engine would hold the port and ~750 MB forever. Never Yap's.
     if not WHISPER_EXTERNAL:
         subprocess.run(["pkill", "-f", f"whisper-server.*--port {WHISPER_PORT}"], stderr=subprocess.DEVNULL)
