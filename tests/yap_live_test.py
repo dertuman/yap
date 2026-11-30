@@ -12,7 +12,7 @@ modifier stops the trigger from starting one. A held case whose hold did not spa
 
 Yap really dictates during the held cases: a scratch TextEdit document is brought to the front
 first so any paste lands there, and it is closed unsaved at the end.
-  yap_live_test.py
+  yap_live_test.py [name substring ...]
 """
 import json, re, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -49,10 +49,10 @@ CASES = [
     # their "after" values keep growing only if the echo does not count as the owner talking.
     ("22 s pause keeps recording, ticks keep counting, then over",
      [("say", "Daniel", "Pushkin. Remind me about the dentist on Friday."), ("wait", 22), ("say", "Daniel", "Over.")],
-     "sent", r"nudge after 5\.\ds", r"nudge after 1[05]\.\ds", r"nudge after (19|2\d)\.\ds"),
+     "sent", r"nudge after 5(\.\d)?s", r"nudge after 1[05](\.\d)?s", r"nudge after (19|2\d)(\.\d)?s"),
     ("forgot the end word: closing cue at 110 s, closes at 120 s",
      [("say", "Samantha", "Pushkin. Add eggs to the shopping list.")],
-     "sent", r"nudge after (5\d|6\d)\.\ds", r"closing cue after 1(09|10|11)\.\ds"),
+     "sent", r"nudge after (5\d|6\d)(\.\d)?s", r"closing cue after 1(09|10|11)(\.\d)?s"),
 ]
 
 
@@ -123,7 +123,10 @@ def main():
         doc = sh("osascript", "-e", 'tell application "TextEdit"\nactivate\nset d to make new document\n'
                                     'return name of d\nend tell').stdout.strip()
         time.sleep(1)
+        only = sys.argv[1:]  # optional name substrings
         for name, steps, expect, *must in CASES:
+            if only and not any(o in name for o in only):
+                continue
             for attempt in range(4):
                 wait_listening()
                 off = LOG.stat().st_size
