@@ -1,0 +1,40 @@
+pos01.wav	pos	Daniel	Pushkin. Remind me to call the bank tomorrow morning. Over.
+pos02.wav	pos	Samantha	Pushkin. Add oat milk and eggs to the shopping list. Roger.
+pos03.wav	pos	Karen	Pushkin. What's on my calendar this afternoon? Over.
+pos04.wav	pos	Moira	Pushkin. Check whether the Ahorita build finished. End of instruction.
+pos05.wav	pos	Rishi	Pushkin. Draft a reply to the landlord saying Friday works. Over.
+pos06.wav	pos	Tessa	Pushkin. Summarise yesterday's revenue. Roger. [+TV]
+pos07.wav	pos	Eddy (English (UK))	Pushkin. Start the nightly tests on staging. Over.
+pos08.wav	pos	Flo (English (US))	Pushkin. Book a table for two at eight. Over. [+TV]
+pos09.wav	pos	Reed (English (UK))	Pushkin. Turn the paywall experiment off. End of instruction.
+pos10.wav	pos	Shelley (English (UK))	Pushkin. Send Isabel the photos from Sunday. Over.
+pos11.wav	pos	Sandy (English (US))	Pushkin. Note that the German lessons need review. Roger. [+TV]
+pos12.wav	pos	Rocko (English (US))	Pushkin. How many new subscribers today? Over.
+pos13.wav	pos	Fred	Pushkin. Open a card for the referral bug. Over.
+pos14.wav	pos	Kathy	Pushkin. Remind me about the wedding paperwork on the eleventh. Over. [+TV]
+pos15.wav	pos	Ralph	Pushkin. Push the latest build to TestFlight. Roger.
+pos16.wav	pos	Tara	Pushkin. What did the Voks call decide? Over.
+pos17.wav	pos	Grandpa (English (UK))	Pushkin. Play the Ahorita listening reel. End of instruction.
+pos18.wav	pos	Eddy (Spanish (Mexico))	Pushkin. Tell the team the meeting moves to Thursday. Over.
+pos19.wav	pos	Paulina	Pushkin. Order more coffee beans. Over. [+TV]
+pos20.wav	pos	Daniel	Hey Pushkin, check the Android crash reports. Over.
+neg01.wav	neg	Daniel	Push it in a bit further, it will click.
+neg02.wav	neg	Samantha	The cushion is on the sofa next to the window.
+neg03.wav	neg	Karen	We carved a pumpkin last night with the kids.
+neg04.wav	neg	Moira	Putin met with his ministers on Tuesday.
+neg05.wav	neg	Rishi	Keep pushing, you are almost there.
+neg06.wav	neg	Tessa	That bush can grow quite tall in summer.
+neg07.wav	neg	Eddy (English (UK))	Push, kick, and then turn around.
+neg08.wav	neg	Flo (English (US))	Could you pass the ketchup, please?
+neg09.wav	neg	Reed (English (UK))	Roger that, over and out.
+neg10.wav	neg	Shelley (English (UK))	Is your cousin coming over tonight?
+neg11.wav	neg	Sandy (English (US))	The prime minister announced new measures this morning.
+neg12.wav	neg	Rocko (English (US))	Don't push in, the king is arriving.
+neg13.wav	neg	Fred	Put some skin cream on before you go outside.
+neg14.wav	neg	Kathy	Pushing in front of the queue is rude.
+neg15.wav	neg	Ralph	Russian literature is wonderful in winter.
+neg16.wav	neg	Tara	Book an appointment with the doctor for Monday.
+neg17.wav	neg	Grandpa (English (UK))	He put his keys in the pocket of his jacket.
+neg18.wav	neg	Paulina	Pásame la sal, por favor, mi amor.
+neg19.wav	neg	Eddy (Spanish (Mexico))	¿Qué quieres comer hoy? Hay pozole y tacos.
+neg20.wav	neg	Samantha	In other news tonight, the central bank kept interest rates unchanged, and forecasters expect rain across the north by the weekend.
