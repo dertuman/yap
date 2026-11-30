@@ -6,6 +6,7 @@ sent:   rising triad, "delivered"
 cancel: falling pair, "dropped, nothing sent"
 discard: quick falling three-note run, lower and longer than cancel, "thrown away as you asked"
 nudge:  one soft note, "still recording, end with over"
+closing: two slow low knocks, "long quiet, closing in 10 s unless you speak"
 
   make_cues.py [name ...]   render only these (existing files stay byte-identical)
 """
@@ -26,6 +27,7 @@ CUES = {
     "discard": (0.42, -12.0, [(0.000, 67, 0.80, 0.030, 0.6), (0.060, 62, 0.70, 0.035, 0.5),
                               (0.120, 55, 0.90, 0.060, 0.45)]),
     "nudge": (0.22, -18.0, [(0.000, 76, 0.60, 0.030, 0.5)]),
+    "closing": (0.75, -12.0, [(0.000, 57, 0.85, 0.040, 0.45), (0.300, 57, 0.85, 0.040, 0.45)]),
 }
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ Yap really dictates during the held cases: a scratch TextEdit document is brough
 first so any paste lands there, and it is closed unsaved at the end.
   yap_live_test.py
 """
-import json, subprocess, sys, tempfile, time
+import json, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
 LOG = Path.home() / "Library/Logs/PushkinVoice.log"
@@ -45,6 +45,14 @@ CASES = [
     ("dictation starts mid-instruction",
      [("say", "Karen", "Pushkin. Tell the team"), ("down",), ("wait", 0.3),
       ("say", "Karen", "this paragraph is for the email."), ("up",)], "cancelled"),
+    # Auto-send off (Yap default). The ticks play through the loopback into Pushkin's own input:
+    # their "after" values keep growing only if the echo does not count as the owner talking.
+    ("22 s pause keeps recording, ticks keep counting, then over",
+     [("say", "Daniel", "Pushkin. Remind me about the dentist on Friday."), ("wait", 22), ("say", "Daniel", "Over.")],
+     "sent", r"nudge after 5\.\ds", r"nudge after 1[05]\.\ds", r"nudge after (19|2\d)\.\ds"),
+    ("forgot the end word: closing cue at 110 s, closes at 120 s",
+     [("say", "Samantha", "Pushkin. Add eggs to the shopping list.")],
+     "sent", r"nudge after (5\d|6\d)\.\ds", r"closing cue after 1(09|10|11)\.\ds"),
 ]
 
 
@@ -93,7 +101,7 @@ def main():
     (tmp / "post.swift").write_text(POSTER)
     sh("swiftc", "-O", str(tmp / "post.swift"), "-o", str(tmp / "post"), check=True)
     clips = {}
-    for _, steps, _ in CASES:
+    for _, steps, *_ in CASES:
         for s in steps:
             if s[0] == "say" and s[2] not in clips:
                 p = tmp / f"c{len(clips)}.wav"
@@ -115,7 +123,7 @@ def main():
         doc = sh("osascript", "-e", 'tell application "TextEdit"\nactivate\nset d to make new document\n'
                                     'return name of d\nend tell').stdout.strip()
         time.sleep(1)
-        for name, steps, expect in CASES:
+        for name, steps, expect, *must in CASES:
             for attempt in range(4):
                 wait_listening()
                 off = LOG.stat().st_size
@@ -136,7 +144,7 @@ def main():
                 if expect == "nothing":
                     time.sleep(4)
                 else:
-                    wait_for(off, needles[expect], 25)
+                    wait_for(off, needles[expect], 150 if must else 25)
                 time.sleep(1)
                 out = log_since(off)
                 if up_at is not None:
@@ -151,6 +159,10 @@ def main():
                     ok = not woke and delivered == 0 and "state paused (dictation)" in out and "release dictation" in out
                 else:
                     ok = needles[expect] in out and delivered == (1 if expect == "sent" else 0)
+                missing = [m for m in must if not re.search(m, out)]
+                if missing:
+                    ok = False
+                    print(f"  missing in log: {missing}", flush=True)
                 lines = [l.split(" ", 1)[1] for l in out.splitlines()
                          if any(k in l for k in ("state ", "hold", "release", "sent", "discarded", "cancelled"))]
                 results.append(ok)

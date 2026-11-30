@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Discard phrase and pause handling, end to end through the real engine (file mode, dry run).
+"""Auto-send mode (Yap toggle on): discard phrase and pause handling, end to end through the real engine (file mode, dry run).
 
 Each case is say segments joined by given pauses, rendered clean and in a "room" (reverb,
 laptop-mic band, pink noise, -10 dB). Exit 1 on any failure.
@@ -65,7 +65,7 @@ def build(segments, voice, cond, out):
 def run(wav, dry):
     env = dict(os.environ, PUSHKIN_WHISPER_PORT="8793")
     p = subprocess.run([str(ROOT / ".venv/bin/python"), str(ROOT / "engine/pushkin.py"), "--file", str(wav),
-                        "--dry-run", str(dry), "--no-cues"], capture_output=True, text=True,
+                        "--dry-run", str(dry), "--no-cues", "--auto-send"], capture_output=True, text=True,
                        stdin=subprocess.DEVNULL, env=env)
     return [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
 

@@ -10,7 +10,12 @@ of ring buffer plus the current instruction) and is dropped after transcription.
 
 Events go to stdout as JSON lines ({"state": ...} / {"event": ...}) for the host app (Yap).
 Commands come on stdin, one per line: mute, unmute, toggle, quit, cues normal|quiet|off,
-hold <who>, release <who>.
+hold <who>, release <who>, autosend on|off.
+
+Auto-send (off by default, the owner's choice): a pause never ends a message. It ends on the end
+word, a discard phrase, mute, or --long-silence (120 s) of quiet, announced by the "closing" cue
+--closing-warn (10 s) before. The soft tick repeats every --nudge (5 s) of quiet either way. With
+auto-send on, --silence (8 s) of quiet sends and nothing said for --no-speech (6 s) cancels.
 
 Hold: while anything holds the engine (Yap dictating, a call being captured) no audio reaches
 the wake detector, so "Pushkin" said mid-dictation never wakes it. Audio is judged by when it
@@ -436,6 +441,7 @@ class Engine:
         self.q = queue.Queue()
         self.muted = False
         self.running = True
+        self.auto_send = args.auto_send
         # Holds: who -> start time while held; spans: (start, end) of past holds, end + tail
         # still suppresses. Live times are capture wall clock, file mode is file seconds.
         self.hold_lock = threading.Lock()
@@ -507,6 +513,9 @@ class Engine:
                 self.hold(c[4:].strip() or "host")
             elif c.startswith("release"):
                 self.release(c[7:].strip() or "host")
+            elif c.startswith("autosend "):
+                self.auto_send = c.split()[1] == "on"
+                emit(event="notice", log=f"auto-send {'on' if self.auto_send else 'off'}")
             elif c.startswith("cues "):
                 self.cues.set_level(c.split()[1])
             elif c == "quit":
@@ -543,7 +552,9 @@ class Engine:
             with wave.open(str(self.args.file)) as w:
                 assert w.getframerate() == RATE and w.getnchannels() == 1
                 a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
-            a = np.concatenate([a, np.zeros(RATE * 10, dtype=np.int16)])  # room for the silence end
+            # room for the silence end (and the long-silence close when auto-send is off)
+            pad = 10 if self.auto_send else self.args.long_silence + 5
+            a = np.concatenate([a, np.zeros(int(RATE * pad), dtype=np.int16)])
             for i in range(0, len(a), CHUNK):
                 if self.args.realtime:
                     time.sleep(CHUNK / RATE)
@@ -663,6 +674,25 @@ class Engine:
                 self.wake_partial_seen = 0
         return False
 
+    def tail_says_end(self, audio, silent_for):
+        """Whisper on the last speech plus a little quiet: 'phrase', 'discard phrase' or None."""
+        n = min(len(audio), int((self.args.tail_window + silent_for) * RATE / CHUNK))
+        quiet = max(0, int((silent_for - 0.8) * RATE / CHUNK))
+        seg = audio[-n:len(audio) - quiet] if quiet else audio[-n:]
+        if not seg:
+            return None
+        try:
+            text = self.whisper.transcribe(np.concatenate(seg))
+        except Exception as e:
+            log(f"tail check failed: {e}")
+            return None
+        text = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", text).strip()
+        if discard_phrase(text):
+            return "discard phrase"
+        if END_SUFFIX_RE.search(text):
+            return "phrase"
+        return None
+
     def capture_instruction(self, source):
         t_wake = time.time()
         wake_pos = self.pos / RATE
@@ -677,8 +707,10 @@ class Engine:
         noise = None
         last_loud = wake_pos
         end_reason = None
-        nudged = False
-        echo_until = 0.0  # our own nudge tick, heard back by the mic, is not the owner talking
+        next_tick = self.args.nudge  # quiet seconds before the next "still recording" tick
+        warned = False
+        tail_checked = False
+        echo_until = 0.0  # our own cue, heard back by the mic, is not the owner talking
         for t, chunk in source:
             if not self.running or self.muted:
                 return
@@ -711,9 +743,10 @@ class Engine:
             seen = words + partial
             if len(seen) != getattr(self, "_seen_len", -1):
                 self._seen_len = len(seen)
-                last_word_change = now
-                if seen:
-                    heard_speech = True
+                if now >= echo_until:  # a cue misheard as a word is not speech either
+                    last_word_change = now
+                    if seen:
+                        heard_speech = True
             silent_for = now - max(last_loud, last_word_change)
             # strip the wake word itself from what counts as instruction speech
             body = [w for w in seen if w not in ("pushkin", "hey")]
@@ -724,21 +757,40 @@ class Engine:
                 end_reason = "discard phrase"
                 break
             # A pause is not the end: thinking mid-sentence must not send half a thought.
-            # After `nudge` s of quiet a soft tick says "still recording, say over"; only a
-            # much longer silence sends without the end word.
-            if (heard_speech or body) and silent_for >= self.args.nudge and not nudged:
-                nudged = True
+            # Every `nudge` s of quiet a soft tick says "still recording, say over".
+            # The small live model misses some end words ("Olva") and discard phrases. After a
+            # short quiet, whisper reads the last few seconds once; its spelling decides.
+            if body and not tail_checked and silent_for >= self.args.tail_check:
+                tail_checked = True
+                why = self.tail_says_end(audio, silent_for)
+                if why:
+                    end_reason = why
+                    break
+            if silent_for < 1.0:
+                tail_checked = False
+                next_tick, warned = self.args.nudge, False
+            elif silent_for >= next_tick:
+                next_tick += self.args.nudge
                 self.cues.play("nudge")
                 echo_until = now + 0.8
                 emit(event="nudge", after=round(silent_for, 1))
-            elif silent_for < 1.0:
-                nudged = False
-            if (heard_speech or body) and silent_for >= self.args.silence:
-                end_reason = "silence"
-                break
-            if not body and now - wake_pos >= self.args.no_speech:
-                end_reason = "nothing said"
-                break
+            if self.auto_send:
+                if (heard_speech or body) and silent_for >= self.args.silence:
+                    end_reason = "silence"
+                    break
+                if not body and now - wake_pos >= self.args.no_speech:
+                    end_reason = "nothing said"
+                    break
+            else:
+                # Only a very long quiet closes it, announced first so it never surprises.
+                if not warned and silent_for >= self.args.long_silence - self.args.closing_warn:
+                    warned = True
+                    self.cues.play("closing")
+                    echo_until = now + 1.2
+                    emit(event="closing", after=round(silent_for, 1))
+                if silent_for >= self.args.long_silence:
+                    end_reason = "long silence" if body else "nothing said"
+                    break
             if now - wake_pos >= self.args.max_len:
                 end_reason = "max length"
                 break
@@ -752,7 +804,7 @@ class Engine:
             return
         # Drop the trailing quiet (up to 8 s of it now): whisper invents "Thank you." in silence.
         keep = len(audio) - max(0, int((now - max(last_loud, last_word_change) - 0.8) * RATE / CHUNK)) \
-            if end_reason == "silence" else len(audio)
+            if end_reason in ("silence", "long silence") else len(audio)
         pcm = np.concatenate(audio[:max(keep, 1)])
         audio.clear()
         try:
@@ -800,9 +852,19 @@ def main():
     ap.add_argument("--preroll", type=float, default=2.5, help="seconds kept before the wake")
     ap.add_argument("--silence", type=float, default=8.0,
                     help="send without the end word after this much silence")
-    ap.add_argument("--nudge", type=float, default=5.0, help="soft 'still recording' tick after this much silence")
+    ap.add_argument("--nudge", type=float, default=5.0, help="soft 'still recording' tick every this much silence")
+    ap.add_argument("--auto-send", action=argparse.BooleanOptionalAction,
+                    default=os.environ.get("PUSHKIN_AUTO_SEND") == "1",
+                    help="end on --silence of quiet (default off: only the end word or --long-silence)")
+    ap.add_argument("--tail-check", type=float, default=1.5,
+                    help="seconds of quiet before whisper checks the tail for an end word or discard phrase")
+    ap.add_argument("--tail-window", type=float, default=5.0, help="seconds of speech the tail check reads")
+    ap.add_argument("--long-silence", type=float, default=120.0,
+                    help="auto-send off: close after this much quiet")
+    ap.add_argument("--closing-warn", type=float, default=10.0,
+                    help="auto-send off: 'closing' cue this long before --long-silence")
     ap.add_argument("--no-speech", type=float, default=6.0, help="cancel if nothing said after wake")
-    ap.add_argument("--max-len", type=float, default=120.0)
+    ap.add_argument("--max-len", type=float, default=600.0, help="hard cap on one message, seconds")
     ap.add_argument("--vosk-model", type=Path, default=VOSK_MODEL)
     ap.add_argument("--verify-model", type=Path, default=VERIFY_MODEL)
     ap.add_argument("--no-verify", dest="verify", action="store_false")
