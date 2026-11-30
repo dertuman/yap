@@ -8,8 +8,14 @@ of ring buffer plus the current instruction) and is dropped after transcription.
   pushkin.py --device "BlackHole 2ch" --dry-run out.jsonl
   pushkin.py --file clip.wav [--realtime]   run a WAV through the same pipeline
 
-Events go to stdout as JSON lines ({"state": ...} / {"event": ...}) for the menu-bar shell.
-Commands come on stdin, one per line: mute, unmute, toggle, quit, cues normal|quiet|off.
+Events go to stdout as JSON lines ({"state": ...} / {"event": ...}) for the host app (Yap).
+Commands come on stdin, one per line: mute, unmute, toggle, quit, cues normal|quiet|off,
+hold <who>, release <who>.
+
+Hold: while anything holds the engine (Yap dictating, a call being captured) no audio reaches
+the wake detector, so "Pushkin" said mid-dictation never wakes it. Audio is judged by when it
+was captured, not when it is processed, and stays ignored for --hold-tail seconds after the
+last release. A hold that lands while an instruction is being recorded drops that instruction.
 """
 import argparse
 import io
@@ -39,6 +45,8 @@ T3_BIN = os.environ.get("T3_BIN") or str(Path.home() / ".t3/bin/t3")
 WHISPER_SERVER = "/opt/homebrew/bin/whisper-server"
 WHISPER_CLI = "/opt/homebrew/bin/whisper-cli"
 WHISPER_PORT = int(os.environ.get("PUSHKIN_WHISPER_PORT", "8791"))
+# Set by Yap: use the whisper-server Yap already keeps loaded instead of starting a second one.
+WHISPER_EXTERNAL = os.environ.get("PUSHKIN_WHISPER_EXTERNAL") == "1"
 WHISPER_MODELS = [
     Path.home() / ".cache/whisper-models/ggml-large-v3-turbo-q5_0.bin",
     Path.home() / "Library/Application Support/Yap/models/ggml-large-v3-turbo-q5_0.bin",
@@ -310,6 +318,8 @@ class Whisper:
     def warm(self):
         with self.lock:
             self.last_use = time.time()
+            if WHISPER_EXTERNAL:
+                return
             if self.proc and self.proc.poll() is None:
                 return
             if not self.model or not Path(WHISPER_SERVER).exists():
@@ -426,6 +436,12 @@ class Engine:
         self.q = queue.Queue()
         self.muted = False
         self.running = True
+        # Holds: who -> start time while held; spans: (start, end) of past holds, end + tail
+        # still suppresses. Live times are capture wall clock, file mode is file seconds.
+        self.hold_lock = threading.Lock()
+        self.holds = {}
+        self.spans = [tuple(map(float, h.split("-"))) for h in (args.hold or [])]
+        self.was_held = False
         self.stream = None
         self.pos = 0  # samples processed
         self.ring = deque(maxlen=int(args.preroll * RATE / CHUNK))
@@ -449,7 +465,7 @@ class Engine:
         import sounddevice as sd
 
         def cb(indata, frames, t, status):
-            self.q.put(indata[:, 0].copy())
+            self.q.put((time.time(), indata[:, 0].copy()))
 
         self.stream = sd.InputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=CHUNK,
                                      device=self.args.device, callback=cb)
@@ -487,6 +503,10 @@ class Engine:
                 self.set_muted(False)
             elif c == "toggle":
                 self.set_muted(not self.muted)
+            elif c.startswith("hold"):
+                self.hold(c[4:].strip() or "host")
+            elif c.startswith("release"):
+                self.release(c[7:].strip() or "host")
             elif c.startswith("cues "):
                 self.cues.set_level(c.split()[1])
             elif c == "quit":
@@ -495,6 +515,28 @@ class Engine:
         else:
             if not self.args.file:
                 self.running = False
+
+    # ---- holds ----
+    def hold(self, who, at=None):
+        with self.hold_lock:
+            self.holds.setdefault(who, time.time() if at is None else at)
+        emit(event="hold", who=who)
+
+    def release(self, who, at=None):
+        with self.hold_lock:
+            start = self.holds.pop(who, None)
+            if start is not None:
+                self.spans.append((start, time.time() if at is None else at))
+                self.spans = self.spans[-20:] if not self.args.file else self.spans
+        emit(event="release", who=who)
+
+    def held_at(self, t, dur=CHUNK / RATE):
+        """True when audio captured over [t - dur, t] overlaps a hold or its tail."""
+        with self.hold_lock:
+            if any(start <= t for start in self.holds.values()):
+                return True
+            tail = self.args.hold_tail
+            return any(start <= t and t - dur <= end + tail for start, end in self.spans)
 
     def chunks(self):
         if self.args.file:
@@ -505,7 +547,7 @@ class Engine:
             for i in range(0, len(a), CHUNK):
                 if self.args.realtime:
                     time.sleep(CHUNK / RATE)
-                yield a[i:i + CHUNK]
+                yield (i + CHUNK) / RATE, a[i:i + CHUNK]
             return
         self.open_mic()
         while self.running:
@@ -521,18 +563,32 @@ class Engine:
         threading.Thread(target=self.commands, daemon=True).start()
         last_housekeeping = time.time()
         source = self.chunks()
-        for chunk in source:
+        for t, chunk in source:
             if not self.running:
                 break
             self.pos += len(chunk)
             if self.muted:
                 continue
+            if self.held_at(t):
+                # Dictation (or a call) owns this audio: nothing of it may reach the detector.
+                if not self.was_held:
+                    self.was_held = True
+                    self.ring.clear()
+                    self.set_state("paused", by=sorted(self.holds) or ["tail"])
+                continue
+            if self.was_held:
+                # The recognizer and the preroll may hold the end of the dictation: start clean.
+                self.was_held = False
+                self.reset_wake()
+                self.ring.clear()
+                self.set_state("listening")
             self.ring.append(chunk)
             self.health(chunk)
             if self.detect_wake(chunk):
                 self.capture_instruction(source)
                 self.reset_wake()
-                self.set_state("listening")
+                if not self.was_held:
+                    self.set_state("listening")
             if time.time() - last_housekeeping > 60:
                 last_housekeeping = time.time()
                 self.whisper.maybe_stop()
@@ -622,8 +678,19 @@ class Engine:
         last_loud = wake_pos
         end_reason = None
         nudged = False
-        for chunk in source:
+        echo_until = 0.0  # our own nudge tick, heard back by the mic, is not the owner talking
+        for t, chunk in source:
             if not self.running or self.muted:
+                return
+            if self.held_at(t):
+                # The owner started dictating: that is not an instruction. Drop it quietly
+                # (Yap plays its own start sound).
+                self.pos += len(chunk)
+                audio.clear()
+                self.was_held = True
+                self.ring.clear()
+                emit(event="cancelled", reason="dictation started")
+                self.set_state("paused", by=sorted(self.holds) or ["tail"])
                 return
             self.pos += len(chunk)
             now = self.pos / RATE
@@ -632,7 +699,7 @@ class Engine:
             db = 20 * np.log10(rms)
             # noise floor: drops fast, rises slowly, so steady background (fan, TV hum) is not speech
             noise = db if noise is None else (db if db < noise else noise + 0.01 * (db - noise))
-            if db > max(noise + 12, -50):
+            if db > max(noise + 12, -50) and now >= echo_until:
                 last_loud = now
             if rec.AcceptWaveform(chunk.tobytes()):
                 text = json.loads(rec.Result()).get("text", "")
@@ -662,6 +729,7 @@ class Engine:
             if (heard_speech or body) and silent_for >= self.args.nudge and not nudged:
                 nudged = True
                 self.cues.play("nudge")
+                echo_until = now + 0.8
                 emit(event="nudge", after=round(silent_for, 1))
             elif silent_for < 1.0:
                 nudged = False
@@ -739,9 +807,14 @@ def main():
     ap.add_argument("--verify-model", type=Path, default=VERIFY_MODEL)
     ap.add_argument("--no-verify", dest="verify", action="store_false")
     ap.add_argument("--verify-conf", type=float, default=0.5)
+    ap.add_argument("--hold-tail", type=float, default=float(os.environ.get("PUSHKIN_HOLD_TAIL", "1.0")),
+                    help="seconds after a hold ends that audio is still ignored")
+    ap.add_argument("--hold", action="append", metavar="START-END",
+                    help="file mode: treat file seconds START-END as held (dictation), repeatable")
     args = ap.parse_args()
-    # A server left by a killed engine would hold the port and ~750 MB forever.
-    subprocess.run(["pkill", "-f", f"whisper-server.*--port {WHISPER_PORT}"], stderr=subprocess.DEVNULL)
+    # A server left by a killed engine would hold the port and ~750 MB forever. Never Yap's.
+    if not WHISPER_EXTERNAL:
+        subprocess.run(["pkill", "-f", f"whisper-server.*--port {WHISPER_PORT}"], stderr=subprocess.DEVNULL)
     engine = Engine(args)
 
     def on_term(signum, frame):

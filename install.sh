@@ -1,6 +1,9 @@
 #!/bin/zsh
-# Set up and install Pushkin Voice: venv, models, cues, app in ~/Applications, start at login.
-#   ./install.sh            install or update, then (re)start
+# Set up and install the Pushkin engine. Yap hosts it (one app owns the mic, and Yap pauses
+# wake detection while you dictate), so by default this installs the runtime, retires the
+# standalone menu-bar app and restarts Yap so it picks up the new engine.
+#   ./install.sh               install or update the engine, restart Yap
+#   ./install.sh --standalone  old setup: Pushkin Voice.app in ~/Applications, start at login
 #   ./install.sh --uninstall
 set -e
 cd "$(dirname "$0")"
@@ -40,6 +43,21 @@ rsync -a .models/vosk-model-small-en-us-0.15 .models/vosk-model-en-us-0.22-lgrap
 uv pip install -q -p "$RT/.venv" vosk sounddevice numpy
 THREAD=$(ls -t "$ROOT"/../memory/door/*/thread 2>/dev/null | head -1 | xargs cat 2>/dev/null)
 printf '{"thread": "%s"}\n' "$THREAD" > "$RT/config.json"
+
+if [[ "$1" != "--standalone" ]]; then
+  # Retire the standalone app: two listeners would both wake on "Pushkin".
+  launchctl bootout gui/$(id -u)/$LABEL 2>/dev/null || true
+  pkill -f "Pushkin Voice.app/Contents/MacOS/PushkinVoice" 2>/dev/null || true
+  rm -f "$PLIST"; rm -rf "$APP"
+  if pgrep -xq Yap; then
+    # Yap restarts the engine it hosts when it exits; quitting Yap reloads everything.
+    osascript -e 'quit app "Yap"' 2>/dev/null || pkill -x Yap || true
+    for _ in {1..20}; do pgrep -xq Yap || break; sleep 0.25; done
+  fi
+  open -a Yap 2>/dev/null || echo "Yap is not installed: build it from the yap repo (./install.sh)"
+  echo "engine installed at $RT, hosted by Yap (standalone app retired)"
+  exit 0
+fi
 
 # Rebuild the app only when its sources change: an ad-hoc signature is new on every build and
 # macOS then asks for the microphone again. Engine-only updates keep the existing grant.
