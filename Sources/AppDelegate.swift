@@ -117,6 +117,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editStyle.keyEquivalentModifierMask = .option
         editStyle.isAlternate = true
         menu.addItem(editStyle)
+        let vocabulary = NSMenuItem(title: "Edit Vocabulary\u{2026}", action: #selector(editVocabulary), keyEquivalent: "")
+        vocabulary.target = self
+        vocabulary.toolTip = "Names Yap should spell your way, and fixes like aurita -> ahorita.\nEdits apply on the next dictation."
+        menu.addItem(vocabulary)
 
         historyMenu = NSMenu()
         historyMenu.delegate = self
@@ -188,6 +192,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.activateFileViewerSelecting([ChatStyle.promptURL, ChatStyle.wordsURL])
     }
 
+    @objc private func editVocabulary() {
+        _ = Vocabulary.load()
+        NSWorkspace.shared.open(Vocabulary.wordsURL)
+    }
+
     // The event tap fails until Accessibility is granted; keep retrying so no relaunch is needed.
     private func installHotKey() {
         hotKey?.stop()
@@ -232,9 +241,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let duration = Wav.duration(of: wav)
         let staged = History.shared.stage(wav)
         let style = Settings.shared.chatStyleEnabled ? ChatStyle.load() : nil
-        transcriber.transcribe(wav, prompt: style?.prompt) { [weak self] raw in
+        let vocabulary = Vocabulary.load()
+        transcriber.transcribe(wav, prompt: vocabulary.prompt(before: style?.prompt)) { [weak self] raw in
             DispatchQueue.main.async {
-                let text = raw.map { style?.apply($0) ?? $0 }
+                let text = raw.map { vocabulary.apply($0) }.map { style?.apply($0) ?? $0 }
                 if let text, !text.isEmpty {
                     self?.stats.record(text: text, duration: duration)
                     if self?.paster.paste(text) != true { NSSound.beep() }

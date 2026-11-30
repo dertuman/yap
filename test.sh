@@ -8,3 +8,5 @@ swiftc Sources/Stats.swift Sources/History.swift Sources/Settings.swift Sources/
 "$TEST_DIR/StatsTests"
 swiftc Sources/ChatStyle.swift Tests/ChatStyleTests.swift -o "$TEST_DIR/ChatStyleTests"
 "$TEST_DIR/ChatStyleTests"
+swiftc Sources/Vocabulary.swift Tests/VocabularyTests.swift -o "$TEST_DIR/VocabularyTests"
+"$TEST_DIR/VocabularyTests"

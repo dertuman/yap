@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Dictation vocabulary
+
+- Yap spells your names right: Edit Vocabulary… opens a word list that steers Whisper toward names like Ahorita, VOKS and Anubix and fixes known mishears (Aurita, Aureta and Vox in real takes).
+- `./vocab-repos.sh` turns spoken repo names into folder names, so "the Ahorita web repo" types "the ahorita-web repo".
+
 ### Call Copilot preview
 
 - Added consistent status colors with text and icons, topic summaries and linked decisions. Personal to-dos remain actionable until marked done; discussed topics are not automatically presented as completed work.
