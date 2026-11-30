@@ -48,6 +48,17 @@ final class PushkinHost {
 
     var muted: Bool { defaults.bool(forKey: "pushkinMuted") }
 
+    /// Off (default): a pause never ends a message, only "over", a discard phrase, mute or two
+    /// minutes of quiet (announced by the closing cue). On: 8 s of quiet sends.
+    var autoSend: Bool {
+        get { defaults.bool(forKey: "pushkinAutoSend") }
+        set {
+            defaults.set(newValue, forKey: "pushkinAutoSend")
+            send("autosend \(newValue ? "on" : "off")")
+            onChange?()
+        }
+    }
+
     // MARK: lifecycle
 
     func start() {
@@ -160,6 +171,7 @@ final class PushkinHost {
         // Yap's whisper-server (Transcriber) is always loaded: no second 750 MB copy.
         env["PUSHKIN_WHISPER_PORT"] = "8767"
         env["PUSHKIN_WHISPER_EXTERNAL"] = "1"
+        env["PUSHKIN_AUTO_SEND"] = autoSend ? "1" : "0"
         if let device = defaults.string(forKey: "pushkinDevice") { env["PUSHKIN_DEVICE"] = device }
         p.environment = env
         let out = Pipe(), err = Pipe(), inp = Pipe()
@@ -260,6 +272,9 @@ final class PushkinHost {
         case "nudge":
             appendLog("nudge after \(obj["after"] ?? "?")s quiet\n")
             detail = "still recording, end with \u{201C}over\u{201D}"
+        case "closing":
+            appendLog("closing cue after \(obj["after"] ?? "?")s quiet\n")
+            detail = "long quiet, closing soon unless you speak"
         case "notice":
             if let t = obj["flash"] as? String { flash(t) }
             if let t = obj["last"] as? String { lastTitle = t.count > 70 ? String(t.prefix(70)) + "\u{2026}" : t }

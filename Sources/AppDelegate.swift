@@ -303,6 +303,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         listen.target = self
         listen.state = pushkin.muted ? .off : .on
         menu.addItem(listen)
+        let auto = NSMenuItem(title: "Send After a Pause", action: #selector(togglePushkinAutoSend), keyEquivalent: "")
+        auto.target = self
+        auto.state = pushkin.autoSend ? .on : .off
+        auto.toolTip = "On: 8 s of quiet sends without \u{201C}over\u{201D}.\nOff: only \u{201C}over\u{201D} ends it, or 2 minutes of quiet after a closing sound."
+        menu.addItem(auto)
         let hour = NSMenuItem(title: "Mute for 1 Hour", action: #selector(mutePushkinHour), keyEquivalent: "")
         hour.target = self
         menu.addItem(hour)
@@ -312,6 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func togglePushkin() { pushkin.toggleMute() }
+    @objc private func togglePushkinAutoSend() { pushkin.autoSend.toggle() }
     @objc private func mutePushkinHour() { pushkin.muteForAnHour() }
     @objc private func openPushkinLog() { pushkin.openLog() }
 
