@@ -59,6 +59,34 @@ final class PushkinHost {
         }
     }
 
+    /// Talk-back: "off", "questions" (default: replies to questions or "tell me" are read aloud)
+    /// or "all" (every reply). Spoken on-device with Kokoro, stopped by saying "stop".
+    static let talkbackModes = [("off", "Off"), ("questions", "Questions Only"), ("all", "Everything")]
+    var talkback: String {
+        get { defaults.string(forKey: "pushkinTalkback") ?? "questions" }
+        set {
+            defaults.set(newValue, forKey: "pushkinTalkback")
+            send("talkback \(newValue)")
+            onChange?()
+        }
+    }
+
+    /// Kokoro speaker ids (engine/talkback.py VOICES).
+    static let voices = [(3, "Heart"), (2, "Bella"), (16, "Michael"), (14, "Fenrir"),
+                         (21, "Emma (British)"), (26, "George (British)")]
+    var voice: Int {
+        get { defaults.object(forKey: "pushkinVoice") as? Int ?? 3 }
+        set {
+            defaults.set(newValue, forKey: "pushkinVoice")
+            send("voice \(newValue)")
+            onChange?()
+        }
+    }
+
+    private(set) var speaking = false
+
+    func stopSpeaking() { send("stop") }
+
     // MARK: lifecycle
 
     func start() {
@@ -142,6 +170,7 @@ final class PushkinHost {
 
     /// Menu bar icon while Yap itself is idle; nil keeps Yap's own.
     var icon: (String, NSColor?)? {
+        if speaking { return ("speaker.wave.2.fill", .systemBlue) }
         switch state {
         case .awake: return ("ear", .systemRed)
         case .transcribing: return ("waveform", .systemOrange)
@@ -172,6 +201,8 @@ final class PushkinHost {
         env["PUSHKIN_WHISPER_PORT"] = "8767"
         env["PUSHKIN_WHISPER_EXTERNAL"] = "1"
         env["PUSHKIN_AUTO_SEND"] = autoSend ? "1" : "0"
+        env["PUSHKIN_TALKBACK"] = talkback
+        env["PUSHKIN_VOICE"] = String(voice)
         if let device = defaults.string(forKey: "pushkinDevice") { env["PUSHKIN_DEVICE"] = device }
         p.environment = env
         let out = Pipe(), err = Pipe(), inp = Pipe()
@@ -285,9 +316,27 @@ final class PushkinHost {
             appendLog("input peak \(obj["peak_db"] ?? "?") dBFS (30 s)\n")
         case "rejected":
             appendLog("wake rejected by verifier\n")
+        case "awaiting":
+            appendLog("waiting for the reply to read aloud (\(obj["why"] ?? ""))\n")
+        case "speaking":
+            speaking = true
+            let text = obj["text"] as? String ?? ""
+            lastTitle = "Said: " + (text.count > 60 ? String(text.prefix(60)) + "\u{2026}" : text)
+            appendLog("speaking (\(obj["why"] ?? ""), voice \(obj["voice"] ?? "")): \(text)\n")
+        case "spoken":
+            speaking = false
+            appendLog("spoken (\(obj["took"] ?? "?")s, \(obj["barge_ins"] ?? 0) pauses)\n")
+        case "speech-stopped":
+            speaking = false
+            appendLog("speech stopped by \(obj["by"] ?? "?") after \(obj["after"] ?? "?")s\n")
+        case "barge-in":
+            appendLog("barge-in, listening for stop (level \(obj["level"] ?? "?"), echo \(obj["echo"] ?? "?"))\n")
+        case "barge-in-resumed":
+            appendLog("resumed, heard: \(obj["heard"] ?? "")\n")
         case "error":
-            appendLog("error: \(obj["error"] ?? "")\n")
-            flash("Not sent")
+            let err = obj["error"] as? String ?? ""
+            appendLog("error: \(err)\n")
+            if err.hasPrefix("talk-back") { speaking = false } else { flash("Not sent") }
         default: break
         }
         onChange?()

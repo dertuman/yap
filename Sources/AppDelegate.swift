@@ -308,6 +308,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         auto.state = pushkin.autoSend ? .on : .off
         auto.toolTip = "On: 8 s of quiet sends without \u{201C}over\u{201D}.\nOff: only \u{201C}over\u{201D} ends it, or 2 minutes of quiet after a closing sound."
         menu.addItem(auto)
+        let talk = NSMenuItem(title: "Talk Back", action: nil, keyEquivalent: "")
+        let talkMenu = NSMenu()
+        for (mode, title) in PushkinHost.talkbackModes {
+            let item = NSMenuItem(title: title, action: #selector(setPushkinTalkback(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode
+            item.state = pushkin.talkback == mode ? .on : .off
+            talkMenu.addItem(item)
+        }
+        talkMenu.addItem(.separator())
+        let voiceHeader = NSMenuItem(title: "Voice", action: nil, keyEquivalent: "")
+        voiceHeader.isEnabled = false
+        talkMenu.addItem(voiceHeader)
+        for (sid, name) in PushkinHost.voices {
+            let item = NSMenuItem(title: name, action: #selector(setPushkinVoice(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = sid
+            item.state = pushkin.voice == sid ? .on : .off
+            item.indentationLevel = 1
+            talkMenu.addItem(item)
+        }
+        talk.submenu = talkMenu
+        talk.toolTip = "Questions Only: replies to questions or \u{201C}tell me\u{201D} are read aloud.\nSay \u{201C}stop\u{201D} to cut it off."
+        menu.addItem(talk)
+        if pushkin.speaking {
+            let stop = NSMenuItem(title: "Stop Speaking", action: #selector(stopPushkinSpeaking), keyEquivalent: "")
+            stop.target = self
+            menu.addItem(stop)
+        }
         let hour = NSMenuItem(title: "Mute for 1 Hour", action: #selector(mutePushkinHour), keyEquivalent: "")
         hour.target = self
         menu.addItem(hour)
@@ -318,6 +347,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func togglePushkin() { pushkin.toggleMute() }
     @objc private func togglePushkinAutoSend() { pushkin.autoSend.toggle() }
+    @objc private func setPushkinTalkback(_ sender: NSMenuItem) {
+        if let mode = sender.representedObject as? String { pushkin.talkback = mode }
+    }
+    @objc private func setPushkinVoice(_ sender: NSMenuItem) { pushkin.voice = sender.tag }
+    @objc private func stopPushkinSpeaking() { pushkin.stopSpeaking() }
     @objc private func mutePushkinHour() { pushkin.muteForAnHour() }
     @objc private func openPushkinLog() { pushkin.openLog() }
 
