@@ -53,6 +53,50 @@ FIND_OUT = {"check", "see", "find", "look", "tell", "confirm", "verify", "explai
 EMBEDDED_RE = re.compile(rf"\b(?:i wonder|i'm wondering|do you know|any idea|wondering) (?:if|whether|{WH})\b", re.I)
 
 
+
+class FileSink:
+    """Stands in for sd.OutputStream when PUSHKIN_TTS_SINK is set: pulls the same callback at real
+    speed (so timing and barge-in behave as live) and writes the reply to a WAV, never a speaker."""
+    latency = 0.02
+
+    def __init__(self, rate, callback, folder):
+        import threading
+        self.rate, self.callback, self.frames, self.run = rate, callback, [], True
+        self.path = Path(folder) / f"reply-{time.time():.3f}.wav"
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def _loop(self):
+        import numpy as np
+        n, step, nxt = 480, 480 / self.rate, time.time()
+        while self.run:
+            out = np.zeros((n, 1), dtype=np.float32)
+            self.callback(out, n, None, None)
+            self.frames.append(out[:, 0].copy())
+            nxt += step
+            time.sleep(max(0.0, nxt - time.time()))
+
+    def close(self):
+        import numpy as np, wave
+        self.run = False
+        self.thread.join(1)
+        a = np.concatenate(self.frames) if self.frames else np.zeros(1, dtype=np.float32)
+        nz = np.flatnonzero(np.abs(a) > 1e-4)
+        a = a[: nz[-1] + 1] if len(nz) else a[:1]
+        with wave.open(str(self.path), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(self.rate)
+            w.writeframes((np.clip(a, -1, 1) * 32767).astype(np.int16).tobytes())
+
+
+def output_stream(rate, callback):
+    sink = os.environ.get("PUSHKIN_TTS_SINK")
+    if sink:
+        return FileSink(rate, callback, sink)
+    import sounddevice as sd
+    return sd.OutputStream(samplerate=rate, channels=1, dtype="float32", callback=callback)
+
 def wants_reply(text):
     """'asked', 'question' or None for the owner's (cleaned) voice message."""
     t = text.strip()
@@ -412,7 +456,7 @@ def speak(text, sid, speed, out_dir=None):
                 break
             x, rate = voice.render(tts, s)
             if stream is None:
-                stream = sd.OutputStream(samplerate=rate, channels=1, dtype="float32", callback=callback)
+                stream = output_stream(rate, callback)
                 stream.start()
             pending.append(((np.asarray(x, dtype=np.float32)), (i, s, round(len(x) / rate, 2), envelope(x, rate))))
         control["last"] = True
@@ -567,7 +611,7 @@ def serve(sid, speed):
     def start_stream():
         nonlocal stream
         if stream is None:
-            stream = sd.OutputStream(samplerate=rate, channels=1, dtype="float32", callback=callback)
+            stream = output_stream(rate, callback)
             stream.start()
 
     try:

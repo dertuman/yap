@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""Live test of Mac Pushkin's conversation mode inside the installed Yap.
+"""Live test of Mac Pushkin's conversation mode inside the installed Yap. SILENT: nothing is played.
 
-Points Yap's Pushkin at the loopback input (BlackHole 2ch) with dry-run door delivery and turn
-text in the trace, restarts Yap, then plays synthesized requests straight into BlackHole (the
-default output stays on the speakers, so replies are heard and never leak into the input).
+Restarts Yap with its engine in test mode: requests are synthesized to WAV files (say -o, no sound)
+and dropped in the engine's --inbox, which feeds them through the same wake word, recording and
+transcription as the mic; every reply and cue goes to WAV files in --tts-sink, never a speaker.
+No microphone, no BlackHole, no output-device or volume change. Send and Cancel are pressed through
+the same Yap path as the hotkey and Escape (a distributed notification).
 Each scenario reads its outcome from ~/Library/Logs/PushkinTurns.jsonl (route, timings) and
 ~/Library/Logs/PushkinVoice.log. Restores Yap afterwards.
   converse_live_test.py [name substring ...]
 """
-import json, subprocess, sys, tempfile, time
+import json, subprocess, sys, tempfile, time, wave
 from pathlib import Path
 
 LOG = Path.home() / "Library/Logs/PushkinVoice.log"
 TURNS = Path.home() / "Library/Logs/PushkinTurns.jsonl"
 DOMAIN = "com.alexk.yap"
-DEVICE = "BlackHole 2ch"
-PY = Path(__file__).resolve().parent.parent / ".venv/bin/python"
-PLAY = r'''
-import sys, sounddevice as sd, soundfile as sf
-d, sr = sf.read(sys.argv[1], dtype="float32")
-dev = [i for i, x in enumerate(sd.query_devices()) if x["name"] == sys.argv[2] and x["max_output_channels"] > 0][0]
-sd.play(d, sr, device=dev, blocking=True)
+POST = r'''
+import Foundation
+DistributedNotificationCenter.default().postNotificationName(.init("com.alexk.yap.pushkin." + CommandLine.arguments[1]),
+                                                             object: nil, userInfo: nil, deliverImmediately: true)
 '''
 
 # (name, steps, check) . steps: ("say", text) plays it, ("wait", s), ("until", needle, timeout)
@@ -47,6 +46,13 @@ def turn_field(key, pred, label):
     def f(turns, log):
         vals = [t.get(key) for t in turns if t.get("kind") == "turn" and key in t]
         return (any(pred(v) for v in vals), f"{label}={vals}")
+    return f
+
+
+def turn_count(n):
+    def f(turns, log):
+        got = len([t for t in turns if t.get("kind") == "turn"])
+        return (got == n, f"turns={got}")
     return f
 
 
@@ -99,39 +105,48 @@ def cleanup():
 
 
 SCENARIOS = [
-    ("meetings", [("say", "Pushkin. Do I have any meetings today?"), ("until", "conv voice-done", 20)],
+    ("meetings", [("say", "Pushkin. Do I have any meetings today?"), ("send",), ("until", "conv voice-done", 20)],
      route_is("meetings", "meetings+open")),
-    ("open next meeting (follow-up, no wake word)",
-     [("say", "Pushkin. What's next on my calendar?"), ("until", "conv voice-done", 20), ("wait", 0.6),
-      ("say", "Open my next meeting."), ("until", "conv voice-done", 25)],
-     all_of(route_is("open-meeting", "meetings+open"), turn_field("followup", lambda v: v is True, "followup"))),
-    ("switch Chrome tab", [("do", setup_tabs), ("say", "Pushkin. Switch to the Example Domain tab."), ("wait", 4)],
-     route_is("chrome-tab")),  # the route is only taken once Chrome's front window shows the tab
-    ("open Finder folder", [("say", "Pushkin. Open my Downloads folder."), ("wait", 4)], route_is("folder")),
-    ("timer", [("say", "Pushkin. Set a timer for ten seconds."), ("until", "conv voice-done", 15), ("wait", 13)],
+    ("pauses never send, the key does",
+     [("say", "Pushkin. Open my [[slnc 3000]] Downloads folder [[slnc 3000]] in Finder."), ("wait", 6),
+      ("check", "no turn before Send"), ("send",), ("wait", 5)],
+     all_of(route_is("folder", "agent"), turn_count(1))),  # whisper may glue words across a 3 s pause
+    ("Escape drops it",
+     [("say", "Pushkin. What time [[slnc 2000]] is it?"), ("wait", 1), ("drop",), ("wait", 4)],
+     all_of(turn_count(0), log_has("discarded"))),
+    ("open next meeting (wake word again)",
+     [("say", "Pushkin. What's next on my calendar?"), ("send",), ("until", "conv voice-done", 20), ("wait", 1),
+      ("say", "Pushkin. Open my next meeting."), ("send",), ("until", "conv voice-done", 25)],
+     route_is("open-meeting", "meetings+open")),
+    ("no open mic after a reply",
+     [("say", "Pushkin. What time is it?"), ("send",), ("until", "conv voice-done", 15), ("wait", 0.5),
+      ("say", "And what day is it?"), ("wait", 6)],
+     turn_count(1)),
+    ("switch Chrome tab", [("do", setup_tabs), ("say", "Pushkin. Switch to the Example Domain tab."), ("send",), ("wait", 4)],
+     route_is("chrome-tab")),
+    ("timer", [("say", "Pushkin. Set a timer for ten seconds."), ("send",), ("until", "conv voice-done", 15), ("wait", 13)],
      all_of(route_is("timer"), trace_kind("timer"))),
     ("read the frontmost window",
-     [("say", "Pushkin. What's in the frontmost window? One sentence."), ("until", "conv voice-done", 60)],
+     [("say", "Pushkin. What's in the frontmost window? One sentence."), ("send",), ("until", "conv voice-done", 60)],
      route_is("agent")),
     ("barge-in",
-     [("say", "Pushkin. Tell me a five sentence story about a cat on a boat."), ("until", "conv speaking", 40),
+     [("say", "Pushkin. Tell me a five sentence story about a cat on a boat."), ("send",), ("until", "conv speaking", 40),
       ("wait", 1.8), ("say", "Stop."), ("wait", 5)],
      trace_kind("barge-in")),
     ("refused risky action",
-     [("say", "Pushkin. Buy the cheapest USB C cable on Amazon in Chrome."), ("until", "conv voice-done", 30)],
+     [("say", "Pushkin. Buy the cheapest USB C cable on Amazon in Chrome."), ("send",), ("until", "conv voice-done", 30)],
      all_of(route_is("refused-buy"), trace_kind("gate"))),
     ("confirm gate, answered no",
-     [("do", setup_scratch), ("say", "Pushkin. Move the selected file in Finder to the trash."),
+     [("do", setup_scratch), ("say", "Pushkin. Move the selected file in Finder to the trash."), ("send",),
       ("until", "conv voice-done", 90), ("wait", 0.8), ("say", "No."), ("wait", 4)],
      all_of(trace_kind("confirm-asked"), route_is("confirm-no"), scratch_kept)),
     ("confirm gate, answered yes",
-     [("do", setup_scratch), ("say", "Pushkin. Move the selected file in Finder to the trash."),
+     [("do", setup_scratch), ("say", "Pushkin. Move the selected file in Finder to the trash."), ("send",),
       ("until", "conv voice-done", 90), ("wait", 0.8), ("say", "Yes."), ("until", "conv voice-done", 40)],
      all_of(trace_kind("confirm-asked"), route_is("confirm-yes"),
             lambda turns, log: (not SCRATCH.exists(), f"scratch file moved={not SCRATCH.exists()}"))),
-    ("door handoff", [("say", "Pushkin. Tell the door to check the paywall spacing on small phones."), ("wait", 6)],
+    ("door handoff", [("say", "Pushkin. Tell the door to check the paywall spacing on small phones."), ("send",), ("wait", 6)],
      all_of(route_is("door"), log_has("conv door"))),
-    ("time", [("say", "Pushkin. What time is it?"), ("until", "conv voice-done", 15)], route_is("time")),
 ]
 
 
@@ -180,31 +195,34 @@ def wait_idle(timeout=40):
 
 
 def main():
-    if sh("SwitchAudioSource", "-c", "-t", "output").stdout.strip() == DEVICE:
-        sys.exit("default output is BlackHole: replies would loop into the input")
     tmp = Path(tempfile.mkdtemp())
-    (tmp / "play.py").write_text(PLAY)
+    inbox, sink = tmp / "inbox", tmp / "sink"
+    inbox.mkdir()
+    sink.mkdir()
+    (tmp / "post.swift").write_text(POST)
+    sh("swiftc", str(tmp / "post.swift"), "-o", str(tmp / "post"), check=True)
     clips = {}
     for _, steps, _ in SCENARIOS:
         for s in steps:
             if s[0] == "say" and s[1] not in clips:
                 p = tmp / f"c{len(clips)}.wav"
-                sh("say", "-v", "Daniel", "-o", str(p), "--data-format=LEI16@22050", s[1], check=True)
+                # written to a file, never played
+                sh("say", "-v", "Daniel", "-o", str(p), "--data-format=LEI16@16000", s[1], check=True)
                 clips[s[1]] = p
     dry = tmp / "door-dry.jsonl"
-    saved = {k: sh("defaults", "read", DOMAIN, k) for k in ("pushkinDevice", "pushkinArgs", "pushkinTraceText", "pushkinTestMeeting")}
+    saved = {k: sh("defaults", "read", DOMAIN, k) for k in ("pushkinArgs", "pushkinTraceText", "pushkinTestMeeting")}
     results = []
     only = sys.argv[1:]
     try:
-        sh("defaults", "write", DOMAIN, "pushkinDevice", DEVICE)
-        sh("defaults", "write", DOMAIN, "pushkinArgs", "-array", "--dry-run", str(dry))
+        sh("defaults", "write", DOMAIN, "pushkinArgs", "-array", "--dry-run", str(dry), "--inbox", str(inbox),
+           "--tts-sink", str(sink))
         sh("defaults", "write", DOMAIN, "pushkinTraceText", "-bool", "true")
         # One meeting with a Meet link 25 minutes out, read alongside the real calendars
         # (never written to them). The code is made up: Meet shows its own not-found page.
         sh("defaults", "write", DOMAIN, "pushkinTestMeeting", "25|Design sync|https://meet.google.com/pkn-test-abc")
         off = size(LOG)
         restart_yap()
-        if not wait_for(LOG, off, "state listening", 60):
+        if not wait_for(LOG, off, "test input: reading WAVs", 60):
             sys.exit("Pushkin never reached listening:\n" + since(LOG, off)[-800:])
         time.sleep(2)
         for name, steps, check in SCENARIOS:
@@ -213,10 +231,21 @@ def main():
             wait_idle()
             time.sleep(1)
             loff, toff, t0 = size(LOG), size(TURNS), time.time()
+            early = False
             for s in steps:
                 if s[0] == "say":
-                    sh(str(PY), str(tmp / "play.py"), str(clips[s[1]]), DEVICE)
+                    src = clips[s[1]]
+                    part = inbox / f"{time.time():.3f}.wav.part"
+                    part.write_bytes(src.read_bytes())
+                    part.rename(part.with_suffix(""))  # the whole file appears at once
+                    with wave.open(str(src)) as w:
+                        time.sleep(w.getnframes() / w.getframerate() + 0.3)
                     mark = size(LOG)
+                elif s[0] in ("send", "drop"):
+                    mark = size(LOG)
+                    sh(str(tmp / "post"), s[0])
+                elif s[0] == "check":
+                    early = " heard (" in since(LOG, loff)
                 elif s[0] == "do":
                     s[1]()
                 elif s[0] == "wait":
@@ -227,6 +256,8 @@ def main():
             log = since(LOG, loff)
             turns = [json.loads(l) for l in since(TURNS, toff).splitlines() if l.strip()]
             ok, note = check(turns, log)
+            if early:
+                ok, note = False, note + " (sent before the key)"
             results.append((name, ok))
             for t in turns:
                 if t.get("kind") == "turn":
@@ -244,7 +275,8 @@ def main():
             if old.returncode:
                 sh("defaults", "delete", DOMAIN, k)
             elif k == "pushkinArgs":
-                pass  # arrays: the harness never ran with custom args before; leave deleted
+                sh("defaults", "delete", DOMAIN, k)  # test mode must never outlive the run
+                print("note: pushkinArgs existed before the run and was removed")
             elif k == "pushkinTraceText":
                 sh("defaults", "write", DOMAIN, k, "-bool", old.stdout.strip())
             else:
@@ -253,6 +285,7 @@ def main():
         off = size(LOG)
         restart_yap()
         wait_for(LOG, off, "state listening", 60)
+    print(f"replies captured silently: {len(list(sink.glob('reply-*.wav')))} WAVs in {sink}")
     print(f"\n{sum(ok for _, ok in results)}/{len(results)} passed")
     sys.exit(0 if results and all(ok for _, ok in results) else 1)
 

@@ -362,6 +362,11 @@ class Cues:
         return path, gain, "ok"
 
     def play(self, name):
+        if os.environ.get("PUSHKIN_TTS_SINK"):
+            # Test sink: no sound anywhere, the cue is only logged.
+            with open(Path(os.environ["PUSHKIN_TTS_SINK"]) / "cues.log", "a") as f:
+                f.write(f"{time.time():.3f} {name}\n")
+            return
         path, gain, why = self.plan(name)
         if gain <= 0:
             if why not in ("disabled", "cues off"):
@@ -767,6 +772,9 @@ class Engine:
                     time.sleep(CHUNK / RATE)
                 yield (i + CHUNK) / RATE, a[i:i + CHUNK]
             return
+        if self.args.inbox:
+            yield from self.inbox_chunks()
+            return
         self.open_mic()
         last = time.time()
         while self.running:
@@ -784,6 +792,35 @@ class Engine:
                     last = time.time()
                     self.reopen_mic()
                 continue
+
+    def inbox_chunks(self):
+        """Test input, silent: no microphone, no audio device. WAVs (16 kHz mono 16-bit) dropped in
+        --inbox are fed at real speed, quiet in between, through the same wake, recording and
+        transcription as the mic."""
+        inbox = Path(self.args.inbox)
+        inbox.mkdir(parents=True, exist_ok=True)
+        log(f"test input: reading WAVs from {inbox}, no microphone")
+        quiet = np.zeros(CHUNK, dtype=np.int16)
+        pending, step, nxt = [], CHUNK / RATE, time.time()
+        while self.running:
+            if not pending:
+                for f in sorted(inbox.glob("*.wav")):
+                    try:
+                        with wave.open(str(f)) as w:
+                            assert w.getframerate() == RATE and w.getnchannels() == 1 and w.getsampwidth() == 2
+                            a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+                        emit(event="test-input", file=f.name, seconds=round(len(a) / RATE, 2))
+                        pending += [a[i:i + CHUNK] for i in range(0, len(a), CHUNK)]
+                    except Exception as e:
+                        log(f"test input {f.name} skipped: {e}")
+                    f.unlink(missing_ok=True)
+                    break
+            chunk = pending.pop(0) if pending else quiet
+            if len(chunk) < CHUNK:
+                chunk = np.concatenate([chunk, np.zeros(CHUNK - len(chunk), dtype=np.int16)])
+            nxt += step
+            time.sleep(max(0.0, nxt - time.time()))
+            yield time.time(), chunk
 
     def reopen_mic(self):
         import sounddevice as sd
@@ -972,7 +1009,8 @@ class Engine:
             self.zero_since = None
         elif getattr(self, "zero_since", None) is None:
             self.zero_since = self.pos
-        if self.zero_since is not None and self.pos - self.zero_since > 15 * RATE and not self.args.file:
+        if self.zero_since is not None and self.pos - self.zero_since > 15 * RATE and not self.args.file \
+                and not self.args.inbox:
             if self.state != "error":
                 self.set_state("error", error="microphone gives only silence: allow Pushkin Voice in System "
                                               "Settings > Privacy & Security > Microphone")
@@ -1676,6 +1714,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--device", default=os.environ.get("PUSHKIN_DEVICE") or None, help="input device name")
     ap.add_argument("--file", type=Path, help="16 kHz mono WAV to run instead of the mic")
+    ap.add_argument("--inbox", type=Path, default=os.environ.get("PUSHKIN_TEST_INBOX") or None,
+                    help="test: read WAVs dropped in this folder instead of the mic (silent, no device)")
+    ap.add_argument("--tts-sink", type=Path, default=os.environ.get("PUSHKIN_TTS_SINK") or None,
+                    help="test: write every reply and cue to files in this folder, never to a speaker")
     ap.add_argument("--realtime", action="store_true", help="feed --file at real speed")
     ap.add_argument("--dry-run", help="append deliveries to this JSONL file instead of the door thread")
     ap.add_argument("--no-cues", action="store_true")
@@ -1730,6 +1772,9 @@ def main():
     ap.add_argument("--spool", type=Path, default=SUPPORT / "speak.jsonl",
                     help="bin/pushkin-say writes items to read aloud here")
     args = ap.parse_args()
+    if args.tts_sink:
+        args.tts_sink.mkdir(parents=True, exist_ok=True)
+        os.environ["PUSHKIN_TTS_SINK"] = str(args.tts_sink)  # the voice processes inherit it
     if args.t3_bin:
         global T3_BIN
         T3_BIN = args.t3_bin
