@@ -420,7 +420,7 @@ class Whisper:
     def _infer(self, pcm16, language):
         self.warm()
         fields = {"response_format": "verbose_json", "temperature": "0.0", "language": language,
-                  "prompt": "Pushkin, Ahorita, Voks."}
+                  "prompt": vocab_prompt()}
         buf = io.BytesIO()
         with wave.open(buf, "wb") as w:
             w.setnchannels(1)
@@ -442,11 +442,47 @@ class Whisper:
                 with urllib.request.urlopen(req, timeout=60) as r:
                     self.last_use = time.time()
                     j = json.loads(r.read().decode())
-                    return j.get("text", "").strip(), j.get("language_probabilities")
+                    return vocab_apply(j.get("text", "").strip()), j.get("language_probabilities")
             except Exception as e:  # server still loading
                 if time.time() > deadline or (self.proc and self.proc.poll() is not None):
                     raise RuntimeError(f"whisper failed: {e}")
                 time.sleep(0.15)
+
+
+# One vocabulary for every voice path: Yap's words.txt and repos.txt, read through the
+# home repo's scripts/vocab (same rules as Yap). Read on every take, so edits apply at once.
+VOCAB_SCRIPT = Path.home() / "Documents/GitHub/scripts/vocab"
+_vocab_mod = None
+
+
+def _vocab():
+    global _vocab_mod
+    if _vocab_mod is None:
+        try:
+            import importlib.machinery
+            import importlib.util
+            loader = importlib.machinery.SourceFileLoader("vocab", str(VOCAB_SCRIPT))
+            spec = importlib.util.spec_from_loader("vocab", loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            _vocab_mod = mod
+        except Exception:
+            _vocab_mod = False
+    return _vocab_mod or None
+
+
+def vocab_prompt():
+    """Whisper's prompt: the owner's names, Pushkin always among them (the wake word)."""
+    v = _vocab()
+    p = v.prompt() if v else ""
+    if not p:
+        return "Pushkin, Ahorita, VOKS."
+    return p if "Pushkin" in p else "Pushkin. " + p
+
+
+def vocab_apply(text):
+    v = _vocab()
+    return v.apply(text) if v and text else text
 
 
 # The door's own housekeeping after a turn (Stop-hook memory notes) is not the answer.
