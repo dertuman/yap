@@ -135,6 +135,56 @@ def ends_with_discard_phrase(words, phrases=None):
     return discard_phrase(" ".join(words[-6:]), phrases) or discard_phrase(" ".join(words[-6:-1]), phrases)
 
 
+# One spoken instruction, one message in the door. The phone (command-android) hears the owner too
+# and its copy reaches the door through `door-push relay`. Both sides write here: the engine its
+# state and what it sent, the relay what it delivered from the phone. The relay holds the phone's
+# copy while this engine is mid-instruction and drops it when this engine sent the same words;
+# this engine skips its own copy when the phone's already went (rare: it woke late).
+LEDGER = SUPPORT / "voice-ledger.jsonl"
+STATE_FILE = SUPPORT / "voice-state.json"
+VOICE_STOP = set("the and you that this for with have are but not was what like just know don't i'm it's can "
+                 "about there they them then would could should because really think want also all any some "
+                 "your our out get got one how why when where which who will from into very can't".split())
+SAME_WINDOW_S = 150
+SAME_OVERLAP = 0.5
+
+
+def voice_words(text):
+    return {w for w in re.findall(r"[a-z0-9']+", text.lower()) if len(w) >= 3 and w not in VOICE_STOP}
+
+
+def same_words(a, b):
+    """Share of the shorter transcript's words found in the other: 0.67 to 0.94 for the same
+    utterance heard by both devices, 0.1 to 0.53 for different ones (owner.log 2026-12-01)."""
+    A, B = voice_words(a), voice_words(b)
+    return bool(A and B) and len(A & B) / min(len(A), len(B)) >= SAME_OVERLAP
+
+
+def ledger_add(src, text):
+    try:
+        SUPPORT.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        rows = [json.loads(l) for l in LEDGER.read_text().splitlines() if l.strip()] if LEDGER.exists() else []
+        rows = [x for x in rows if now - x.get("t", 0) < 3600] + [{"src": src, "t": round(now, 3), "text": text}]
+        tmp = LEDGER.with_suffix(".tmp")
+        tmp.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows))
+        tmp.replace(LEDGER)
+    except Exception as e:  # never block a send on the ledger
+        log(f"ledger write failed: {e}")
+
+
+def ledger_has(src, text, window=SAME_WINDOW_S):
+    try:
+        now = time.time()
+        for line in LEDGER.read_text().splitlines():
+            x = json.loads(line) if line.strip() else {}
+            if x.get("src") == src and now - x.get("t", 0) <= window and same_words(x.get("text", ""), text):
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def emit(**obj):
     obj.setdefault("t", round(time.time(), 3))
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
@@ -509,6 +559,12 @@ class Engine:
         if s != self.state:
             self.state = s
             emit(state=s, **extra)
+            if not self.args.dry_run:
+                try:
+                    SUPPORT.mkdir(parents=True, exist_ok=True)
+                    STATE_FILE.write_text(json.dumps({"state": s, "t": round(time.time(), 3), "pid": os.getpid()}))
+                except OSError:
+                    pass
 
     def reset_wake(self):
         self.wake = self.K(self.model, RATE, json.dumps(WAKE_GRAMMAR))
@@ -929,8 +985,14 @@ class Engine:
             self.cues.play("cancel")
             emit(event="cancelled", reason="cancel phrase or empty", raw=raw)
             return
+        if not self.args.dry_run and ledger_has("phone", text):
+            self.cues.play("sent")
+            emit(event="cancelled", reason="duplicate: the phone already sent it", raw=raw)
+            return
         self.set_state("sending")
         err = self.deliver.send(text)
+        if not err and not self.args.dry_run:
+            ledger_add("mac", text)
         t_sent = time.time()
         if err:
             self.cues.play("cancel")
