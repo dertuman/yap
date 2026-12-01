@@ -10,7 +10,7 @@ Each scenario reads its outcome from ~/Library/Logs/PushkinTurns.jsonl (route, t
 ~/Library/Logs/PushkinVoice.log. Restores Yap afterwards.
   converse_live_test.py [name substring ...]
 """
-import json, subprocess, sys, tempfile, time, wave
+import json, re, subprocess, sys, tempfile, time, wave
 from pathlib import Path
 
 LOG = Path.home() / "Library/Logs/PushkinVoice.log"
@@ -111,6 +111,23 @@ SCENARIOS = [
      [("say", "Pushkin. Open my [[slnc 3000]] Downloads folder [[slnc 3000]] in Finder."), ("wait", 6),
       ("check", "no turn before Send"), ("send",), ("wait", 5)],
      all_of(route_is("folder", "agent"), turn_count(1))),  # whisper may glue words across a 3 s pause
+    # Spoken end words (owner, 01.12 23:02 and 23:20): no key is pressed in these four.
+    ("over sends without a key",
+     [("say", "Pushkin. Open a card for the referral bug, over."), ("until", " heard (", 15),
+      ("until", "conv voice-done", 40)],
+     all_of(turn_count(1), turn_field("text", lambda t: "referral" in t.lower() and not re.search(r"\bover\W*$", t, re.I),
+                                      "text"))),
+    ("scratch that drops it",
+     [("say", "Pushkin. Tell the team the build is broken, scratch that."), ("until", "discarded", 15), ("wait", 2)],
+     all_of(turn_count(0), log_has("discarded (dropped)"),
+            lambda turns, log: (" heard (" not in log, f"nothing heard={' heard (' not in log}"))),
+    ("over keeps the first over",
+     [("say", "Pushkin. Hand it over to Dan, over."), ("until", " heard (", 15), ("until", "conv voice-done", 40)],
+     all_of(turn_count(1), turn_field("text", lambda t: re.search(r"\bover to dan\W*$", t, re.I) is not None, "text"))),
+    ("mid-sentence pause, no end word, waits for the key",
+     [("say", "Pushkin. Remind me to call [[slnc 3000]] the bank tomorrow morning."), ("wait", 8),
+      ("check", "no turn before the key"), ("drop",), ("wait", 3)],
+     all_of(turn_count(0), log_has("discarded (dropped)"))),
     ("Escape drops it",
      [("say", "Pushkin. What time [[slnc 2000]] is it?"), ("wait", 1), ("drop",), ("wait", 4)],
      all_of(turn_count(0), log_has("discarded"))),
