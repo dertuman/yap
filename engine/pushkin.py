@@ -598,6 +598,8 @@ class Engine:
         self.turn = 0
         self.followup_until = 0.0     # capture time until which speech needs no wake word
         self.followup_pending = 0.0   # seconds of follow-up to open once the voice finishes
+        self.send_now = False         # the host's "send" (Yap hotkey, panel Send) ends the turn being recorded
+        self.drop_now = False         # the host's "drop" (Escape, panel X) throws it away
         self.fu = None                # free recognizer listening during a follow-up window
         # Holds: who -> start time while held; spans: (start, end) of past holds, end + tail
         # still suppresses. Live times are capture wall clock, file mode is file seconds.
@@ -693,6 +695,10 @@ class Engine:
             elif c.startswith("mode ") and c.split()[1] in ("converse", "door"):
                 self.mode = c.split()[1]
                 emit(event="notice", log=f"mode {self.mode}")
+            elif c == "send":
+                self.send_now = True
+            elif c == "drop":
+                self.drop_now = True
             elif c.startswith("speak-end "):
                 self.talker.stream_end(c.split()[1])
             elif c.startswith("speak "):
@@ -1075,6 +1081,7 @@ class Engine:
         tail_checked = False
         echo_until = 0.0  # our own cue, heard back by the mic, is not the owner talking
         spec = None  # converse: whisper started early on a short pause, used if nothing follows
+        self.send_now = self.drop_now = False
         for t, chunk in source:
             if not self.running or self.muted:
                 return
@@ -1120,31 +1127,31 @@ class Engine:
                 emit(event="partial", turn=turn, text=" ".join(body))
             door_turn = converse and DOOR_PREFIX_RE.match(" ".join(body)) is not None
             if converse and not door_turn:
-                # Whisper starts on the first short pause, in parallel with the wait for the
-                # endpoint; speaking again throws that guess away.
-                # Any later loud chunk or newly recognised word means the guess is stale: a soft
-                # syllable ("...loads folder") can be under the loudness bar yet still be speech.
+                # Keys only (owner, 01.12): silence never ends a turn and no spoken word sends or drops
+                # it, since any word can turn up in normal speech. Yap's hotkey (or the panel's Send)
+                # sends; Escape (or the panel's X) drops. A turn past the cap is dropped, never sent.
+                # Whisper runs on each pause in the background, so a Send after a pause usually finds
+                # the text ready; any later speech makes that guess stale.
                 voice_mark = (last_loud, last_word_change)
                 if spec and spec["mark"] != voice_mark:
                     spec = None
-                if body and spec is None and now - max(last_loud, last_word_change) >= self.args.spec_after \
-                        and body[-1] not in DANGLING:
+                if body and spec is None and silent_for >= self.args.spec_after:
                     spec = {"mark": voice_mark, "done": threading.Event(), "at": time.time()}
                     threading.Thread(target=self.speculate, args=(spec, np.concatenate(audio)), daemon=True).start()
-                # A conversational turn ends on a short pause; a dangling "and" or "the" waits longer.
-                # The pause is timed from the last loud chunk: Vosk settles its words a few
-                # hundred ms after the audio, which would stretch every endpoint.
-                quiet = min(now - last_loud, now - last_word_change + 0.45)
-                if body and quiet >= self.args.endpoint * (2 if body[-1] in DANGLING else 1):
+                if self.send_now:
+                    end_reason = "key"
+                    break
+                if self.drop_now:
+                    end_reason = "dropped"
+                    break
+                if followup and body and len(body) <= 4 and silent_for >= 0.6:
+                    # Only the confirm gate opens a follow-up: its short yes or no ends on a pause.
                     end_reason = "endpoint"
                     break
-                if body and ends_with_end_phrase(seen) and now - last_word_change >= 0.3:
-                    end_reason = "phrase"
+                if not heard_speech and now - wake_pos >= (2.5 if followup else 15.0):
+                    end_reason = "nothing said"  # a false wake: dropped, never sent
                     break
-                if not body and now - wake_pos >= (2.5 if followup else 5.0):
-                    end_reason = "nothing said"
-                    break
-                if now - wake_pos >= 60:
+                if now - wake_pos >= self.args.converse_cap:
                     end_reason = "max length"
                     break
                 continue
@@ -1199,6 +1206,13 @@ class Engine:
             end_reason = "eof"
         t_end = time.time()
         self.set_state("transcribing", reason=end_reason)
+        if converse and end_reason in ("dropped", "max length"):
+            audio.clear()
+            if turn:
+                self.talker.stream_cancel(turn)
+            self.cues.play("discard")
+            emit(event="discarded", reason=end_reason, turn=turn)
+            return
         if end_reason == "nothing said":
             if turn:
                 self.talker.stream_cancel(turn)
@@ -1208,11 +1222,11 @@ class Engine:
             return
         # Drop the trailing quiet (up to 8 s of it now): whisper invents "Thank you." in silence.
         keep = len(audio) - max(0, int((now - max(last_loud, last_word_change) - 0.8) * RATE / CHUNK)) \
-            if end_reason in ("silence", "long silence", "endpoint") else len(audio)
+            if end_reason in ("silence", "long silence", "endpoint", "key") else len(audio)
         pcm = np.concatenate(audio[:max(keep, 1)])
         audio.clear()
         try:
-            if spec and end_reason == "endpoint" and spec["done"].wait(10) and spec.get("text") is not None:
+            if spec and end_reason in ("endpoint", "key") and spec["done"].wait(10) and spec.get("text") is not None:
                 raw = spec["text"]
                 emit(event="speculative", turn=turn, saved_ms=int((t_end - spec["at"]) * 1000))
             else:
@@ -1223,7 +1237,7 @@ class Engine:
             return
         del pcm  # instruction audio is gone from here on
         t_text = time.time()
-        if discard_phrase(raw):
+        if not converse and discard_phrase(raw):
             if turn:
                 self.talker.stream_cancel(turn)
             self.cues.play("discard")
@@ -1433,9 +1447,7 @@ class Talker:
                          underruns=stats.get("underruns"), max_gap=stats.get("max_gap"))
             if mine:
                 emit(event="voice-done", turn=turn)
-                if spoke and self.stopped_by and self.stopped_by.startswith("heard"):
-                    self.e.open_followup(8)  # stopped by voice: the next thing they say needs no wake word
-                elif self.e.followup_pending:
+                if self.e.followup_pending:
                     self.e.open_followup(self.e.followup_pending)
 
     # ---- speaking ----
@@ -1691,8 +1703,10 @@ def main():
                     default="converse" if os.environ.get("PUSHKIN_MODE") == "converse" else "door",
                     help="converse: short turns go to the host (Yap) to answer; door: every message to the door")
     ap.add_argument("--endpoint", type=float, default=0.7, help="converse: seconds of quiet that end a turn")
-    ap.add_argument("--spec-after", type=float, default=0.3,
+    ap.add_argument("--spec-after", type=float, default=0.6,
                     help="conversation: seconds of pause before whisper starts early")
+    ap.add_argument("--converse-cap", type=float, default=180.0,
+                    help="conversation: a turn this long is discarded, never sent")
     ap.add_argument("--max-len", type=float, default=600.0, help="hard cap on one message, seconds")
     ap.add_argument("--vosk-model", type=Path, default=VOSK_MODEL)
     ap.add_argument("--verify-model", type=Path, default=VERIFY_MODEL)
