@@ -1187,6 +1187,22 @@ class Engine:
                 if body and ends_with_discard_phrase(seen, ["scratch that"]) and silent_for >= 0.6:
                     end_reason = "dropped"
                     break
+                # And "over" (or "over and out", "roger") as the last words sends it (owner, 01.12 23:20).
+                if body and ends_with_end_phrase(seen) and silent_for >= 0.6:
+                    end_reason = "phrase"
+                    break
+                if silent_for < 1.0:
+                    tail_checked = False  # new speech: check its tail again on the next pause
+                # The small live model misses some of them; whisper reads the last seconds once.
+                if body and not tail_checked and silent_for >= self.args.tail_check:
+                    tail_checked = True
+                    why = self.tail_says_end(audio, silent_for)
+                    if why == "phrase":
+                        end_reason = "phrase"
+                        break
+                    if why == "discard phrase":
+                        end_reason = "dropped"
+                        break
                 if followup and body and len(body) <= 4 and silent_for >= 0.6:
                     # Only the confirm gate opens a follow-up: its short yes or no ends on a pause.
                     end_reason = "endpoint"
