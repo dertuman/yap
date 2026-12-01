@@ -44,6 +44,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         pushkin.onChange = { [weak self] in self?.refreshPushkin() }
         conversation = Conversation(host: pushkin)
+        conversation?.overlay.onSend = { [weak self] in self?.sendPushkinTurn() }
+        conversation?.overlay.onDrop = { [weak self] in self?.dropPushkinTurn() }
+        // Escape cancels a request being recorded. Seen, not swallowed: the front app gets it too.
+        escMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            if e.keyCode == 53 { DispatchQueue.main.async { self?.dropPushkinTurn() } }
+        }
         pushkin.start()
     }
 
@@ -227,6 +233,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onStop: { [weak self] in self?.endRecording() },
             onCancel: { [weak self] in self?.cancelRecording() }
         )
+        // While Pushkin records a request, a tap of the same key sends it instead of dictating.
+        hotKey?.intercept = { [weak self] in self?.pushkinRecording ?? false }
+        hotKey?.onIntercept = { [weak self] in self?.sendPushkinTurn() }
         if hotKey?.isActive != true {
             hotKey = nil
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -236,6 +245,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         refreshMenu()
+    }
+
+    private var escMonitor: Any?
+
+    /// Pushkin is recording a request (after the wake word): keys decide when it is sent.
+    private var pushkinRecording: Bool { pushkin.conversation && pushkin.state == .awake }
+
+    private func sendPushkinTurn() {
+        guard pushkinRecording else { return }
+        pushkin.sendNow()
+        conversation?.overlay.show(heard: nil, answer: "Sending", state: .working)
+    }
+
+    private func dropPushkinTurn() {
+        guard pushkinRecording else { return }
+        pushkin.dropTurn()
     }
 
     private func beginRecording() {

@@ -14,7 +14,13 @@ final class HotKey {
         case stopping(chord: Bool)
         /// Pressed together with another modifier: ignored until released.
         case ignored
+        /// Taken by the host (Pushkin's send): fires `onIntercept` on release unless it became a chord.
+        case intercepted(chord: Bool)
     }
+
+    /// Asked on each clean press: true hands the press to `onIntercept` instead of dictation.
+    var intercept: (() -> Bool)?
+    var onIntercept: (() -> Void)?
 
     /// Every side-specific modifier bit (IOLLEvent.h) plus fn.
     private static let allModifierMasks: UInt64 =
@@ -173,13 +179,15 @@ final class HotKey {
         case .idle:
             if otherHeld {
                 state = .ignored
+            } else if intercept?() == true {
+                state = .intercepted(chord: false)
             } else {
                 state = .held(since: Date())
                 onStart()
             }
         case .latched:
             state = .stopping(chord: otherHeld)
-        case .held, .stopping, .ignored:
+        case .held, .stopping, .ignored, .intercepted:
             break
         }
     }
@@ -202,6 +210,9 @@ final class HotKey {
             }
         case .ignored:
             state = .idle
+        case .intercepted(let chord):
+            state = .idle
+            if !chord { onIntercept?() }
         case .idle, .latched:
             break
         }
@@ -214,6 +225,8 @@ final class HotKey {
             onCancel()
         case .stopping:
             state = .stopping(chord: true)
+        case .intercepted:
+            state = .intercepted(chord: true)
         default:
             break
         }

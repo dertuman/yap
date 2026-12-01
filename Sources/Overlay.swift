@@ -9,8 +9,14 @@ final class Overlay {
     private let heardField = NSTextField(labelWithString: "")
     private let answerField = NSTextField(labelWithString: "")
     private let listField = NSTextField(labelWithString: "")
+    private let sendButton = NSButton(title: "Send", target: nil, action: nil)
+    private let dropButton = NSButton(title: "", target: nil, action: nil)
+    private let controls = NSStackView()
     private var hideWork: DispatchWorkItem?
     private var heard = ""
+    /// The panel's Send and X while a request is being recorded (same as the hotkey and Escape).
+    var onSend: (() -> Void)?
+    var onDrop: (() -> Void)?
 
     var enabled: Bool { UserDefaults.standard.object(forKey: "pushkinOverlay") as? Bool ?? true }
 
@@ -49,7 +55,21 @@ final class Overlay {
             f.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             f.preferredMaxLayoutWidth = 356
         }
-        let stack = NSStackView(views: [heardField, answerField, listField])
+        sendButton.bezelStyle = .rounded
+        sendButton.keyEquivalent = ""
+        sendButton.target = self
+        sendButton.action = #selector(sendClicked)
+        sendButton.title = "Send (\(Settings.shared.triggerKey.title))"
+        dropButton.bezelStyle = .rounded
+        dropButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Cancel")
+        dropButton.toolTip = "Cancel (Esc)"
+        dropButton.target = self
+        dropButton.action = #selector(dropClicked)
+        controls.orientation = .horizontal
+        controls.spacing = 6
+        controls.setViews([sendButton, dropButton], in: .leading)
+        controls.isHidden = true
+        let stack = NSStackView(views: [heardField, answerField, listField, controls])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 3
@@ -83,6 +103,9 @@ final class Overlay {
         heardField.isHidden = heardField.stringValue.isEmpty
         answerField.isHidden = answerField.stringValue.isEmpty
         listField.isHidden = listField.stringValue.isEmpty
+        // Send and X only while a request is being recorded; otherwise clicks pass through.
+        controls.isHidden = state != .listening
+        p.ignoresMouseEvents = state != .listening
         let border: NSColor = state == .confirm ? .systemOrange : .clear
         p.contentView?.layer?.borderColor = border.cgColor
         answerField.textColor = state == .confirm ? .systemOrange : .labelColor
@@ -123,6 +146,9 @@ final class Overlay {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
         }
     }
+
+    @objc private func sendClicked() { onSend?() }
+    @objc private func dropClicked() { onDrop?() }
 
     /// Top right of the screen with the mouse, just under the menu bar.
     private func place(_ p: NSPanel) {

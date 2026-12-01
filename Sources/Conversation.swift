@@ -19,7 +19,9 @@ final class Conversation {
     private var timers: [Timer] = []
     private var pendingAnnouncements: [String] = []
 
-    static let followup = 8.0
+    /// No open mic after a reply: every request starts with the wake word (owner, 01.12). Only the
+    /// confirm gate listens for its yes or no without one.
+    static let followup = 0.0
     private let traceURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/PushkinTurns.jsonl")
 
     init(host: PushkinHost) {
@@ -29,6 +31,8 @@ final class Conversation {
         host.onEvent = { [weak self] e in self?.event(e) }
     }
 
+    private var listeningHint: String { "Listening. \(Settings.shared.triggerKey.title) sends, Esc cancels." }
+
     // MARK: engine events
 
     private func event(_ e: [String: Any]) {
@@ -36,9 +40,11 @@ final class Conversation {
         switch e["event"] as? String {
         case "awake":
             agent.prewarm()
-            overlay.show(heard: "", answer: "Listening", state: .listening)
+            overlay.show(heard: "", answer: listeningHint, state: .listening)
         case "partial":
-            if let t = e["text"] as? String, !t.isEmpty { overlay.show(heard: t, answer: nil, state: .listening) }
+            if let t = e["text"] as? String, !t.isEmpty {
+                overlay.show(heard: t, answer: listeningHint, state: .listening)
+            }
         case "first-audio":
             if turn == current || timing["turn"] as? String == turn, let at = e["at"] as? Double {
                 timing["first_audio_ms"] = Int((at - turnStart) * 1000)
@@ -56,7 +62,11 @@ final class Conversation {
                 overlay.show(heard: nil, answer: "Stopped", state: .idle)
             }
         case "cancelled", "discarded":
-            if e["turn"] != nil { overlay.hide(after: 0.5) }
+            guard e["turn"] != nil else { break }
+            let capped = e["reason"] as? String == "max length"
+            overlay.show(heard: nil, answer: capped ? "Dropped: over 3 minutes without Send" : "Dropped, nothing sent",
+                         state: .idle)
+            overlay.hide(after: capped ? 4 : 1.5)
         case "door":
             let ok = e["ok"] as? Bool ?? false
             overlay.show(heard: nil, answer: ok ? "Sent to the door" : "Door send failed", state: .idle)

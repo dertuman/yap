@@ -130,6 +130,12 @@ final class PushkinHost {
 
     func cancelTurn(_ turn: String) { send("cancel \(turn)") }
 
+    /// Ends the turn being recorded and sends it, like saying "go ahead" (the Yap hotkey).
+    func sendNow() { send("send") }
+
+    /// Throws away the turn being recorded (Escape, the panel's X).
+    func dropTurn() { send("drop") }
+
     /// Speech outside a turn (a timer going off): the engine's one-shot voice.
     func announce(_ turn: String, _ text: String) { send("say " + text.replacingOccurrences(of: "\n", with: " ")) }
 

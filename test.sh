@@ -11,5 +11,5 @@ swiftc Sources/ChatStyle.swift Tests/ChatStyleTests.swift -o "$TEST_DIR/ChatStyl
 swiftc Sources/Vocabulary.swift Tests/VocabularyTests.swift -o "$TEST_DIR/VocabularyTests"
 "$TEST_DIR/VocabularyTests"
 swiftc Sources/Conversation.swift Sources/AX.swift Sources/Agent.swift Sources/Meetings.swift Sources/Overlay.swift \
-    Sources/Pushkin.swift Sources/Vocabulary.swift Tests/RouterTests.swift -o "$TEST_DIR/RouterTests"
+    Sources/Pushkin.swift Sources/Vocabulary.swift Sources/Settings.swift Tests/RouterTests.swift -o "$TEST_DIR/RouterTests"
 "$TEST_DIR/RouterTests"
