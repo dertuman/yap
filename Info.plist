@@ -22,6 +22,10 @@
 	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>In call mode Yap transcribes the other side of your call on this Mac.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Pushkin reads your calendar to answer what meetings you have and open the next one.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Pushkin reads your calendar to answer what meetings you have and open the next one.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Yap records your voice to transcribe it where your cursor is.</string>
 </dict>

@@ -13,6 +13,18 @@ import Carbon.HIToolbox
 final class PushkinHost {
     enum State: String {
         case off, starting, listening, paused, awake, transcribing, sending, muted, error
+        case followUp = "follow-up"
+    }
+
+    /// One finished turn in conversation mode, as the engine heard it.
+    struct Utterance {
+        let turn: String
+        let text: String
+        let followup: Bool
+        let lastVoice: Double   // wall clock of the last voiced frame
+        let textAt: Double      // wall clock the final transcript was ready
+        let endpointMs: Int
+        let whisperMs: Int
     }
 
     private(set) var state = State.off
@@ -21,6 +33,10 @@ final class PushkinHost {
     private(set) var flashText: String?
     private(set) var muteUntil: Date?
     var onChange: (() -> Void)?
+    /// Conversation mode: the engine hands every finished turn here instead of to the door.
+    var onUtterance: ((Utterance) -> Void)?
+    /// Every engine event in conversation mode (partial text, first audio, spoken, door...).
+    var onEvent: (([String: Any]) -> Void)?
 
     private var engine: Process?
     private var engineIn: FileHandle?
@@ -84,6 +100,40 @@ final class PushkinHost {
     }
 
     private(set) var speaking = false
+
+    /// On (default): "Pushkin" starts a conversation turn that Yap answers (fast paths, the
+    /// computer agent, "tell the door"). Off: every message goes to the door, ended by "over".
+    var conversation: Bool {
+        get { defaults.object(forKey: "pushkinConversation") as? Bool ?? true }
+        set {
+            defaults.set(newValue, forKey: "pushkinConversation")
+            send("mode \(newValue ? "converse" : "door")")
+            onChange?()
+        }
+    }
+
+    // MARK: conversation commands
+
+    /// Text for this turn's voice. Whole sentences: each starts rendering as it arrives.
+    func say(_ turn: String, _ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, let json = try? JSONSerialization.data(withJSONObject: [t]),
+              var arr = String(data: json, encoding: .utf8) else { return }
+        arr.removeFirst(); arr.removeLast()  // the bare JSON string
+        send("speak \(turn) \(arr)")
+    }
+
+    func endTurn(_ turn: String, followup: Double) {
+        send("speak-end \(turn)")
+        if followup > 0 { send("followup \(followup)") }
+    }
+
+    func cancelTurn(_ turn: String) { send("cancel \(turn)") }
+
+    /// Speech outside a turn (a timer going off): the engine's one-shot voice.
+    func announce(_ turn: String, _ text: String) { send("say " + text.replacingOccurrences(of: "\n", with: " ")) }
+
+    func toDoor(_ text: String) { send("door " + text.replacingOccurrences(of: "\n", with: " ")) }
 
     func stopSpeaking() { send("stop") }
 
@@ -158,7 +208,10 @@ final class PushkinHost {
         switch state {
         case .listening: return "Pushkin: listening"
         case .paused: return "Pushkin: paused while you dictate"
-        case .awake: return detail.isEmpty ? "Pushkin: recording, end with \u{201C}over\u{201D}" : "Pushkin: \(detail)"
+        case .awake:
+            if conversation { return "Pushkin: listening to you" }
+            return detail.isEmpty ? "Pushkin: recording, end with \u{201C}over\u{201D}" : "Pushkin: \(detail)"
+        case .followUp: return "Pushkin: listening, no wake word needed"
         case .transcribing: return "Pushkin: transcribing"
         case .sending: return "Pushkin: sending to the door"
         case .muted: return "Pushkin: muted"
@@ -171,14 +224,19 @@ final class PushkinHost {
     /// Menu bar icon while Yap itself is idle; nil keeps Yap's own.
     var icon: (String, NSColor?)? {
         if speaking { return ("speaker.wave.2.fill", .systemBlue) }
+        if let busy = busyIcon { return busy }
         switch state {
         case .awake: return ("ear", .systemRed)
+        case .followUp: return ("ear", .systemBlue)
         case .transcribing: return ("waveform", .systemOrange)
         case .sending: return ("paperplane.fill", .systemBlue)
         case .error: return ("exclamationmark.triangle", .systemYellow)
         default: return nil
         }
     }
+
+    /// Set by the conversation while it works or waits for a yes.
+    var busyIcon: (String, NSColor?)? { didSet { onChange?() } }
 
     // MARK: engine
 
@@ -203,6 +261,7 @@ final class PushkinHost {
         env["PUSHKIN_AUTO_SEND"] = autoSend ? "1" : "0"
         env["PUSHKIN_TALKBACK"] = talkback
         env["PUSHKIN_VOICE"] = String(voice)
+        env["PUSHKIN_MODE"] = conversation ? "converse" : "door"
         if let device = defaults.string(forKey: "pushkinDevice") { env["PUSHKIN_DEVICE"] = device }
         p.environment = env
         let out = Pipe(), err = Pipe(), inp = Pipe()
@@ -284,7 +343,27 @@ final class PushkinHost {
             appendLog("state \(s)" + (detail.isEmpty ? "" : ": \(detail)")
                 + ((obj["by"] as? [String]).map { " (\($0.joined(separator: ", ")))" } ?? "") + "\n")
         }
-        switch obj["event"] as? String {
+        let event = obj["event"] as? String
+        if conversation, let event, Self.conversationEvents.contains(event) {
+            if event == "utterance" {
+                let u = Utterance(turn: obj["turn"] as? String ?? "?", text: obj["text"] as? String ?? "",
+                                  followup: obj["followup"] as? Bool ?? false,
+                                  lastVoice: obj["last_voice"] as? Double ?? Date().timeIntervalSince1970,
+                                  textAt: obj["text_at"] as? Double ?? Date().timeIntervalSince1970,
+                                  endpointMs: obj["endpoint_ms"] as? Int ?? 0, whisperMs: obj["whisper_ms"] as? Int ?? 0)
+                appendLog("turn \(u.turn) heard (\(u.text.count) chars, endpoint \(u.endpointMs) ms, whisper \(u.whisperMs) ms)\n")
+                onUtterance?(u)
+            }
+            if event != "partial" && event != "utterance" {
+                appendLog("conv \(event) \(obj["turn"] as? String ?? "")"
+                    + (event == "door" ? " ok=\(obj["ok"] as? Bool ?? false)" : "")
+                    + (event == "followup" ? " open=\(obj["open"] as? Bool ?? false)" : "")
+                    + (event == "speech-stopped" ? " by=\(obj["by"] as? String ?? "")" : "") + "\n")
+            }
+            onEvent?(obj)
+        }
+        if event == "awake" || obj["state"] as? String == "awake" { onEvent?(["event": "awake"]) }
+        switch event {
         case "sent":
             let text = obj["text"] as? String ?? ""
             lastTitle = "Sent: " + (text.count > 60 ? String(text.prefix(60)) + "\u{2026}" : text)
@@ -341,6 +420,11 @@ final class PushkinHost {
         }
         onChange?()
     }
+
+    private static let conversationEvents: Set<String> = [
+        "utterance", "partial", "first-audio", "voice-ready", "spoken", "speech-stopped", "followup", "door",
+        "voice-done", "cancelled", "discarded", "speaking",
+    ]
 
     private func flash(_ text: String) {
         flashText = text

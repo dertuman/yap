@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let pushkin = PushkinHost()
     private var pushkinItem: NSMenuItem!
     private var pushkinMenu: NSMenu!
+    private var conversation: Conversation!
     private var baseIcon: (name: String, tint: NSColor?) = ("mic", nil)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -42,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         copilot.startPolling()
 
         pushkin.onChange = { [weak self] in self?.refreshPushkin() }
+        conversation = Conversation(host: pushkin)
         pushkin.start()
     }
 
@@ -308,6 +310,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         auto.state = pushkin.autoSend ? .on : .off
         auto.toolTip = "On: 8 s of quiet sends without \u{201C}over\u{201D}.\nOff: only \u{201C}over\u{201D} ends it, or 2 minutes of quiet after a closing sound."
         menu.addItem(auto)
+        let convo = NSMenuItem(title: "Conversation Mode", action: #selector(togglePushkinConversation), keyEquivalent: "")
+        convo.target = self
+        convo.state = pushkin.conversation ? .on : .off
+        convo.toolTip = "On: Pushkin answers and acts on this Mac (calendar, apps, Chrome).\nOff: everything goes to the door thread."
+        menu.addItem(convo)
         let talk = NSMenuItem(title: "Talk Back", action: nil, keyEquivalent: "")
         let talkMenu = NSMenu()
         for (mode, title) in PushkinHost.talkbackModes {
@@ -347,6 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func togglePushkin() { pushkin.toggleMute() }
     @objc private func togglePushkinAutoSend() { pushkin.autoSend.toggle() }
+    @objc private func togglePushkinConversation() { pushkin.conversation.toggle() }
     @objc private func setPushkinTalkback(_ sender: NSMenuItem) {
         if let mode = sender.representedObject as? String { pushkin.talkback = mode }
     }
