@@ -1182,6 +1182,11 @@ class Engine:
                 if self.drop_now:
                     end_reason = "dropped"
                     break
+                # One spoken exception (owner, 01.12 23:02): "scratch that" as the last words drops
+                # the turn and stops listening. Only this phrase: it is rare in normal speech.
+                if body and ends_with_discard_phrase(seen, ["scratch that"]) and silent_for >= 0.6:
+                    end_reason = "dropped"
+                    break
                 if followup and body and len(body) <= 4 and silent_for >= 0.6:
                     # Only the confirm gate opens a follow-up: its short yes or no ends on a pause.
                     end_reason = "endpoint"
