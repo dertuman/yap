@@ -2,3 +2,5 @@
 .venv/
 build/
 *.aiff
+__pycache__/
+*.pyc
