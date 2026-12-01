@@ -762,13 +762,40 @@ class Engine:
                 yield (i + CHUNK) / RATE, a[i:i + CHUNK]
             return
         self.open_mic()
+        last = time.time()
         while self.running:
             try:
-                yield self.q.get(timeout=0.5)
+                item = self.q.get(timeout=0.5)
+                last = time.time()
+                yield item
             except queue.Empty:
                 if self.muted:
                     self.whisper.maybe_stop()
+                    last = time.time()
+                elif time.time() - last > self.args.mic_stall:
+                    # The input stream can die without an error (device change, coreaudiod restart):
+                    # no callbacks at all, so Pushkin goes deaf. Reopen it on the current device.
+                    last = time.time()
+                    self.reopen_mic()
                 continue
+
+    def reopen_mic(self):
+        import sounddevice as sd
+        log(f"mic stalled: no audio for {self.args.mic_stall:.0f} s, reopening")
+        try:
+            if self.stream:
+                self.stream.abort()
+                self.stream.close()
+        except Exception as e:
+            log(f"mic close failed: {e}")
+        self.stream = None
+        try:
+            sd._terminate()  # re-scan devices: the old default may be gone
+            sd._initialize()
+            self.open_mic()
+            log("mic reopened")
+        except Exception as e:
+            log(f"mic reopen failed: {e}")
 
     # ---- main loop ----
     def run(self):
@@ -1671,6 +1698,8 @@ def main():
     ap.add_argument("--verify-model", type=Path, default=VERIFY_MODEL)
     ap.add_argument("--no-verify", dest="verify", action="store_false")
     ap.add_argument("--verify-conf", type=float, default=0.5)
+    ap.add_argument("--mic-stall", type=float, default=3.0,
+                    help="reopen the microphone after this long with no audio callbacks at all")
     ap.add_argument("--speech-tail", type=float, default=0.35,
                     help="seconds of input dropped after Pushkin's own voice ends (room echo)")
     ap.add_argument("--hold-tail", type=float, default=float(os.environ.get("PUSHKIN_HOLD_TAIL", "1.0")),
