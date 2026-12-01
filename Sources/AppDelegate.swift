@@ -50,6 +50,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         escMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
             if e.keyCode == 53 { DispatchQueue.main.async { self?.dropPushkinTurn() } }
         }
+        // Silent tests press Send and Cancel through the same path as the hotkey and Escape.
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: .init("com.alexk.yap.pushkin.send"), object: nil, queue: .main) { [weak self] _ in
+            self?.sendPushkinTurn()
+        }
+        dnc.addObserver(forName: .init("com.alexk.yap.pushkin.drop"), object: nil, queue: .main) { [weak self] _ in
+            self?.dropPushkinTurn()
+        }
         pushkin.start()
     }
 

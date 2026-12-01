@@ -408,7 +408,10 @@ final class Conversation {
         let timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] t in
             guard let self else { return }
             self.timers.removeAll { $0 === t }
-            NSSound(named: "Glass")?.play()
+            // A silent test run (engine --tts-sink) plays nothing on the speakers.
+            if !(UserDefaults.standard.stringArray(forKey: "pushkinArgs") ?? []).contains("--tts-sink") {
+                NSSound(named: "Glass")?.play()
+            }
             self.overlay.show(heard: nil, answer: label.isEmpty ? "Timer done" : "Timer done: \(label)", state: .idle)
             self.overlay.hide(after: 8)
             self.announce(label.isEmpty ? "Timer's done." : "Timer's done: \(label).")
