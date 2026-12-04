@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Queue something for Pushkin to read aloud on the Mac (talk-back).
+
+  pushkin-say [--urgent] "text"        or text on stdin
+
+Urgent items are read in the default "questions only" mode and in "everything"; plain items
+only in "everything". Off reads nothing. Items older than 10 minutes are dropped unread. The
+engine reads the first 1 to 3 sentences, without links, paths or ids. Use --urgent for things
+the owner must hear now (a production outage, a blocking decision with a deadline), never for
+routine progress or worker results.
+"""
+import argparse, json, sys, time
+from pathlib import Path
+
+SPOOL = Path.home() / "Library/Application Support/PushkinVoice/speak.jsonl"
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+ap.add_argument("--urgent", action="store_true")
+ap.add_argument("text", nargs="*")
+a = ap.parse_args()
+text = " ".join(a.text).strip() or sys.stdin.read().strip()
+if not text:
+    sys.exit("nothing to say")
+SPOOL.parent.mkdir(parents=True, exist_ok=True)
+with open(SPOOL, "a") as f:
+    f.write(json.dumps({"t": time.time(), "text": text, "urgent": a.urgent}) + "\n")
+print("queued" + (" (urgent)" if a.urgent else ""))
