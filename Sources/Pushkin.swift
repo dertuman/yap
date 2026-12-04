@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 
 /// Pushkin, the always-on voice front door, hosted inside Yap so one app owns the microphone.
 ///
-/// Runs the Pushkin engine (pushkin-voice repo, installed to Application Support by its
+/// Runs the Pushkin engine (yap/pushkin, installed to Application Support by its
 /// install.sh) as a child process. Being Yap's child, it uses Yap's microphone grant and Yap's
 /// already-loaded whisper-server. While Yap dictates (or captures a call) the engine is held:
 /// audio from then until a second after the release never reaches the wake detector, so
@@ -148,7 +148,7 @@ final class PushkinHost {
     func start() {
         guard installed else {
             state = .off
-            detail = "Not installed: run pushkin-voice/install.sh"
+            detail = "Not installed: run yap/pushkin/install.sh"
             onChange?()
             return
         }
@@ -249,7 +249,7 @@ final class PushkinHost {
     private func startEngine() {
         if standaloneRunning() {
             state = .error
-            detail = "quit the old Pushkin Voice app (pushkin-voice/install.sh retires it)"
+            detail = "quit the old Pushkin Voice app (pushkin/install.sh retires it)"
             appendLog("standalone Pushkin Voice is running; not starting a second listener\n")
             onChange?()
             DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.startEngine() }
