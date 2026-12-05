@@ -18,6 +18,8 @@ final class Conversation {
     private var confirm: (turn: String, question: String, expires: Date, answer: (Bool) -> Void)?
     private var timers: [Timer] = []
     private var pendingAnnouncements: [String] = []
+    /// The turn being recorded: whisper partials for any other (late, from an ended turn) are ignored.
+    private var listeningTurn: String?
 
     /// No open mic after a reply: every request starts with the wake word (owner, 01.12). Only the
     /// confirm gate listens for its yes or no without one.
@@ -39,10 +41,12 @@ final class Conversation {
         let turn = e["turn"] as? String
         switch e["event"] as? String {
         case "awake":
+            listeningTurn = turn
             agent.prewarm()
             overlay.show(heard: "", answer: listeningHint, state: .listening)
         case "partial":
-            if let t = e["text"] as? String, !t.isEmpty {
+            // Whisper's text for the turn so far (the engine never shows its small live model's guesses).
+            if let t = e["text"] as? String, !t.isEmpty, turn == nil || turn == listeningTurn {
                 overlay.show(heard: t, answer: listeningHint, state: .listening)
             }
         case "first-audio":
@@ -63,6 +67,7 @@ final class Conversation {
             }
         case "cancelled", "discarded":
             guard e["turn"] != nil else { break }
+            if turn == listeningTurn { listeningTurn = nil }
             let capped = e["reason"] as? String == "max length"
             overlay.show(heard: nil, answer: capped ? "Dropped: over 3 minutes without Send" : "Dropped, nothing sent",
                          state: .idle)
@@ -86,6 +91,7 @@ final class Conversation {
             if confirm == nil { agent.cancel(); host.cancelTurn(c) }
         }
         current = u.turn
+        if listeningTurn == u.turn { listeningTurn = nil }
         turnStart = u.lastVoice
         timing = ["turn": u.turn, "endpoint_ms": u.endpointMs, "whisper_ms": u.whisperMs,
                   "text_ready_ms": Int((u.textAt - u.lastVoice) * 1000), "followup": u.followup]

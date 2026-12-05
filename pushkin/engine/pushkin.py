@@ -194,10 +194,15 @@ def ledger_has(src, text, window=SAME_WINDOW_S):
     return False
 
 
+_emit_lock = threading.Lock()
+
+
 def emit(**obj):
     obj.setdefault("t", round(time.time(), 3))
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with _emit_lock:  # live partials come from a worker thread: one whole line at a time
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def log(msg):
@@ -235,6 +240,14 @@ def clean_transcript(text):
     if text and text[-1] not in ".?!":
         text += "."
     return text[:1].upper() + text[1:]
+
+
+def live_text(raw):
+    """Whisper's text for the turn so far, as shown while the owner talks: cleaned like the final."""
+    if not raw:
+        return ""
+    text = clean_transcript(raw)
+    return text if len(re.sub(r"\W", "", text)) >= 2 else ""
 
 
 # Conversation mode: a turn that starts like this is a message for the door and keeps the door's
@@ -963,11 +976,17 @@ class Engine:
             self.talker.await_reply(text, why)
 
     def speculate(self, spec, pcm):
+        """Whisper on the turn so far. Shown live as the partial text (the same engine, prompt and
+        vocabulary as the final), and reused as the final text when nothing was said after it."""
         try:
             spec["text"] = self.whisper.transcribe(pcm)
         except Exception:
             spec["text"] = None
         spec["done"].set()
+        text = live_text(spec["text"])
+        if text and not spec.get("stale") and spec.get("turn"):
+            emit(event="partial", turn=spec["turn"], text=text, source="whisper",
+                 ms=int((time.time() - spec["at"]) * 1000), audio_s=round(len(pcm) / RATE, 1))
 
     def free(self):
         """Nothing else owns the moment: not recording, not dictating, no call, not muted."""
@@ -1104,7 +1123,6 @@ class Engine:
         self.whisper.warm()
         self.set_state("awake", at=round(wake_pos, 2), turn=turn, **self.wake_info)
         last_voice_wall = time.time()
-        last_partial = ""
         # Keep the preroll: "Pushkin, add milk" said in one breath must not lose "add milk".
         audio = list(self.ring)
         rec = self.K(self.model, RATE)
@@ -1164,9 +1182,18 @@ class Engine:
             silent_for = now - max(last_loud, last_word_change)
             # strip the wake word itself from what counts as instruction speech
             body = [w for w in seen if w not in ("pushkin", "hey")]
-            if converse and " ".join(seen) != last_partial:
-                last_partial = " ".join(seen)
-                emit(event="partial", turn=turn, text=" ".join(body))
+            # The partial text on screen is whisper's, never the small live model's guesses (owner,
+            # 05.12: Vosk partials read as garbage). Vosk still hears the wake word, end words and
+            # pauses; whisper reruns on the turn so far every `live_step` s of new audio (one run at
+            # a time) and on each pause, and the run that saw the last voice is the final text.
+            voice_mark = (last_loud, last_word_change)
+            if converse and body and (spec is None or spec["done"].is_set()) and \
+                    (spec is None or spec["mark"] != voice_mark) and \
+                    (spec is None or len(audio) - spec["n"] >= self.args.live_step * RATE / CHUNK
+                     or silent_for >= self.args.spec_after):
+                spec = {"mark": voice_mark, "n": len(audio), "done": threading.Event(), "at": time.time(),
+                        "turn": turn}
+                threading.Thread(target=self.speculate, args=(spec, np.concatenate(audio)), daemon=True).start()
             door_turn = converse and DOOR_PREFIX_RE.match(" ".join(body)) is not None
             if converse and not door_turn:
                 # Keys only (owner, 01.12): silence never ends a turn and no spoken word sends or drops
@@ -1174,12 +1201,6 @@ class Engine:
                 # sends; Escape (or the panel's X) drops. A turn past the cap is dropped, never sent.
                 # Whisper runs on each pause in the background, so a Send after a pause usually finds
                 # the text ready; any later speech makes that guess stale.
-                voice_mark = (last_loud, last_word_change)
-                if spec and spec["mark"] != voice_mark:
-                    spec = None
-                if body and spec is None and silent_for >= self.args.spec_after:
-                    spec = {"mark": voice_mark, "done": threading.Event(), "at": time.time()}
-                    threading.Thread(target=self.speculate, args=(spec, np.concatenate(audio)), daemon=True).start()
                 if self.send_now:
                     end_reason = "key"
                     break
@@ -1288,8 +1309,11 @@ class Engine:
             if end_reason in ("silence", "long silence", "endpoint", "key") else len(audio)
         pcm = np.concatenate(audio[:max(keep, 1)])
         audio.clear()
+        if spec:
+            spec["stale"] = True  # a run still going shows nothing once the turn has ended
         try:
-            if spec and end_reason in ("endpoint", "key") and spec["done"].wait(10) and spec.get("text") is not None:
+            if spec and spec["mark"] == (last_loud, last_word_change) and end_reason in ("endpoint", "key") \
+                    and spec["done"].wait(10) and spec.get("text") is not None:
                 raw = spec["text"]
                 emit(event="speculative", turn=turn, saved_ms=int((t_end - spec["at"]) * 1000))
             else:
@@ -1772,6 +1796,8 @@ def main():
     ap.add_argument("--endpoint", type=float, default=0.7, help="converse: seconds of quiet that end a turn")
     ap.add_argument("--spec-after", type=float, default=0.6,
                     help="conversation: seconds of pause before whisper starts early")
+    ap.add_argument("--live-step", type=float, default=0.8,
+                    help="conversation: seconds of new audio between live whisper partials")
     ap.add_argument("--converse-cap", type=float, default=180.0,
                     help="conversation: a turn this long is discarded, never sent")
     ap.add_argument("--max-len", type=float, default=600.0, help="hard cap on one message, seconds")

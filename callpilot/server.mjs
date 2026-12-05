@@ -13,6 +13,7 @@ import { analyze } from './brain.mjs';
 import { ask } from './ask.mjs';
 import * as t3 from './t3.mjs';
 import * as engines from './whisper.mjs';
+import * as vocab from './vocab.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const arg = (name) => {
@@ -198,7 +199,10 @@ function promptFor(speaker) {
   // Recent words steer spelling, names and the language mix of the next chunk.
   // The fixed bilingual opener stops Whisper from translating Spanish into English when the
   // recent text happens to be English (it reads the prompt as the language to write in).
-  const primer = 'Hola, ¿qué tal? Okay, let\'s do it. Vale, perfecto.';
+  // The owner's names (Yap's words.txt, same as dictation) lead, so "VOKS" and "Ahorita" come out
+  // spelled their way; the primer and the recent words stay last, closest to the audio.
+  const names = vocab.load().prompt();
+  const primer = (names ? names + ' ' : '') + 'Hola, ¿qué tal? Okay, let\'s do it. Vale, perfecto.';
   if (!call) return primer;
   const recent = call.segments.slice(-6).map((s) => s.text).join(' ');
   return primer + ' ' + recent.slice(-180);
@@ -213,7 +217,9 @@ async function transcribe(wav, prompt, base = WHISPER) {
   const res = await fetch(base + '/inference', { method: 'POST', body: form });
   if (!res.ok) throw new Error(String(res.status));
   const j = await res.json();
-  return clean(j.text || '');
+  // Hallucinations are judged on Whisper's own words, then the owner's spelling fixes apply.
+  const text = clean(j.text || '');
+  return text && vocab.load().apply(text);
 }
 
 function clean(text) {

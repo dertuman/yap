@@ -5,6 +5,7 @@ import ApplicationServices
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let recorder = Recorder()
     private let transcriber = Transcriber()
+    private lazy var speechAPI = SpeechAPI(transcriber: transcriber)
     private let paster = Paster()
     private var hotKey: HotKey?
     private var statusItem: NSStatusItem!
@@ -37,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         promptForTriggerAccess()
 
         transcriber.startServer()
+        speechAPI.start()  // the same whisper and vocabulary for every other mic on this Mac (port 8766)
         installHotKey()
 
         copilot.onChange = { [weak self] in self?.refreshCallState() }
@@ -97,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         pushkin.stop()
+        speechAPI.stop()
         transcriber.stopServer()
         copilot.shutdown()
     }

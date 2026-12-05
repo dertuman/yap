@@ -2,7 +2,8 @@ import Foundation
 
 /// Runs whisper-server as a child process so the model stays loaded between dictations.
 final class Transcriber {
-    private let port = 8767
+    static let port = 8767
+    private var port: Int { Self.port }
     private var server: Process?
     private let modelPath = NSString(
         string: "~/Library/Application Support/Yap/models/ggml-large-v3-turbo-q5_0.bin"
@@ -41,7 +42,12 @@ final class Transcriber {
             completion(nil)
             return
         }
-        attempt(audio: audio, prompt: prompt, retriesLeft: 60, completion: completion)
+        transcribe(audio: audio, prompt: prompt, completion: completion)
+    }
+
+    /// A 16 kHz WAV already in memory (the local API). `retries` covers the model still loading.
+    func transcribe(audio: Data, prompt: String? = nil, retries: Int = 60, completion: @escaping (String?) -> Void) {
+        attempt(audio: audio, prompt: prompt, retriesLeft: retries, completion: completion)
     }
 
     // Retries cover the model still loading right after launch.
