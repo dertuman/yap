@@ -67,6 +67,8 @@ final class Settings {
     private let soundsName = "soundsEnabled"
     private let historyName = "historyEnabled"
     private let chatStyleName = "chatStyleEnabled"
+    private let sentSoundName = "pushkinSentSound"
+    private let sentVolumeName = "pushkinSentSoundVolume"
     private let defaults = UserDefaults.standard
 
     private init() {
@@ -74,6 +76,8 @@ final class Settings {
             soundsName: true,
             historyName: true,
             chatStyleName: false,
+            sentSoundName: true,
+            sentVolumeName: 0.5,
         ])
     }
 
@@ -95,5 +99,17 @@ final class Settings {
     var chatStyleEnabled: Bool {
         get { defaults.bool(forKey: chatStyleName) }
         set { defaults.set(newValue, forKey: chatStyleName) }
+    }
+
+    /// Pushkin: a short sound when a request is sent ("over" or the send key).
+    var sentSoundEnabled: Bool {
+        get { defaults.bool(forKey: sentSoundName) }
+        set { defaults.set(newValue, forKey: sentSoundName) }
+    }
+
+    /// The sent sound's own level, 0...1, relative to the Mac's output volume.
+    var sentSoundVolume: Float {
+        get { min(1, max(0, defaults.float(forKey: sentVolumeName))) }
+        set { defaults.set(min(1, max(0, newValue)), forKey: sentVolumeName) }
     }
 }

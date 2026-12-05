@@ -44,6 +44,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         pushkin.onChange = { [weak self] in self?.refreshPushkin() }
         conversation = Conversation(host: pushkin)
+        // Door mode has no conversation overlay of its own: flash "Sent" there too.
+        pushkin.onSent = { [weak self] text in
+            guard let self, !self.pushkin.conversation, let overlay = self.conversation?.overlay else { return }
+            overlay.show(heard: text, answer: "Sent", state: .idle)
+            overlay.hide(after: 2.5)
+        }
         conversation?.overlay.onSend = { [weak self] in self?.sendPushkinTurn() }
         conversation?.overlay.onDrop = { [weak self] in self?.dropPushkinTurn() }
         // Escape cancels a request being recorded. Seen, not swallowed: the front app gets it too.
@@ -123,7 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pushkinMenu.delegate = self
         pushkinItem = NSMenuItem(title: "Pushkin", action: nil, keyEquivalent: "")
         pushkinItem.submenu = pushkinMenu
-        pushkinItem.toolTip = "Say \u{201C}Pushkin\u{201D}, speak, end with \u{201C}over\u{201D}. Sent to the door thread. Paused while you dictate."
+        pushkinItem.toolTip = "Say \u{201C}Pushkin\u{201D}, speak, end with \u{201C}over\u{201D}. Sent to your agent. Paused while you dictate."
         menu.addItem(pushkinItem)
         menu.addItem(.separator())
 
@@ -346,7 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let convo = NSMenuItem(title: "Conversation Mode", action: #selector(togglePushkinConversation), keyEquivalent: "")
         convo.target = self
         convo.state = pushkin.conversation ? .on : .off
-        convo.toolTip = "On: Pushkin answers and acts on this Mac (calendar, apps, Chrome).\nOff: everything goes to the door thread."
+        convo.toolTip = "On: Pushkin answers and acts on this Mac (calendar, apps, Chrome).\nOff: everything is sent to your agent."
         menu.addItem(convo)
         let talk = NSMenuItem(title: "Talk Back", action: nil, keyEquivalent: "")
         let talkMenu = NSMenu()
@@ -372,6 +378,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         talk.submenu = talkMenu
         talk.toolTip = "Questions Only: replies to questions or \u{201C}tell me\u{201D} are read aloud.\nSay \u{201C}stop\u{201D} to cut it off."
         menu.addItem(talk)
+        let sentSound = NSMenuItem(title: "Sound When Sent", action: #selector(togglePushkinSentSound), keyEquivalent: "")
+        sentSound.target = self
+        sentSound.state = Settings.shared.sentSoundEnabled ? .on : .off
+        sentSound.toolTip = "A short sound when \u{201C}over\u{201D} or the send key sends a request.\nMuted Mac: the screen still shows Sent."
+        menu.addItem(sentSound)
+        if Settings.shared.sentSoundEnabled { menu.addItem(sentVolumeItem()) }
         if pushkin.speaking {
             let stop = NSMenuItem(title: "Stop Speaking", action: #selector(stopPushkinSpeaking), keyEquivalent: "")
             stop.target = self
@@ -385,6 +397,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(log)
     }
 
+    /// The sent sound's own level, as a slider row inside the menu.
+    private func sentVolumeItem() -> NSMenuItem {
+        let slider = NSSlider(value: Double(Settings.shared.sentSoundVolume), minValue: 0, maxValue: 1,
+                              target: self, action: #selector(setSentVolume(_:)))
+        slider.isContinuous = false
+        slider.controlSize = .small
+        slider.toolTip = "Volume of the sent sound, relative to the Mac\u{2019}s volume"
+        slider.setAccessibilityLabel("Sent sound volume")
+        let icon = NSImageView(image: NSImage(systemSymbolName: "speaker.wave.1", accessibilityDescription: nil) ?? NSImage())
+        icon.contentTintColor = .secondaryLabelColor
+        let row = NSStackView(views: [icon, slider])
+        row.spacing = 6
+        row.edgeInsets = NSEdgeInsets(top: 2, left: 20, bottom: 2, right: 14)
+        row.frame = NSRect(x: 0, y: 0, width: 220, height: 24)
+        let item = NSMenuItem()
+        item.view = row
+        return item
+    }
+
+    @objc private func setSentVolume(_ sender: NSSlider) {
+        Settings.shared.sentSoundVolume = Float(sender.doubleValue)
+        SentCue.shared.preview()
+    }
+
+    @objc private func togglePushkinSentSound() { Settings.shared.sentSoundEnabled.toggle() }
     @objc private func togglePushkin() { pushkin.toggleMute() }
     @objc private func togglePushkinAutoSend() { pushkin.autoSend.toggle() }
     @objc private func togglePushkinConversation() { pushkin.conversation.toggle() }

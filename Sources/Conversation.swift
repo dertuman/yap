@@ -69,7 +69,7 @@ final class Conversation {
             overlay.hide(after: capped ? 4 : 1.5)
         case "door":
             let ok = e["ok"] as? Bool ?? false
-            overlay.show(heard: nil, answer: ok ? "Sent to the door" : "Door send failed", state: .idle)
+            overlay.show(heard: nil, answer: ok ? "On it" : "Couldn\u{2019}t send, try again", state: .idle)
             overlay.hide(after: 4)
         case "followup":
             if e["open"] as? Bool == false, confirm != nil { expireConfirm() }
@@ -90,7 +90,8 @@ final class Conversation {
         timing = ["turn": u.turn, "endpoint_ms": u.endpointMs, "whisper_ms": u.whisperMs,
                   "text_ready_ms": Int((u.textAt - u.lastVoice) * 1000), "followup": u.followup]
         if UserDefaults.standard.bool(forKey: "pushkinTraceText") { timing["text"] = u.text }
-        overlay.show(heard: u.text, answer: nil, state: .working)
+        // "Over" or the send key: say "Sent" on screen too, for a muted Mac or a missed sound.
+        overlay.show(heard: u.text, answer: u.sent ? "Sent" : nil, state: .working)
         let text = Self.normalize(u.text)
         let route = routeTurn(u.turn, text, raw: u.text)
         timing["route"] = route
@@ -390,13 +391,13 @@ final class Conversation {
     func toDoor(_ text: String, turn: String?) {
         var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else {
-            if let turn { say(turn, "What should I tell the door?"); endTurn(turn) }
+            if let turn { say(turn, "What should I do?"); endTurn(turn) }
             return
         }
         t = t.prefix(1).uppercased() + t.dropFirst()
         host.toDoor(t)
         if let turn {
-            say(turn, "Sent to the door.")
+            say(turn, "On it.")
             endTurn(turn, followup: 0)
         }
         note("sent to the door: \(t)")

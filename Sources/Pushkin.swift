@@ -25,6 +25,9 @@ final class PushkinHost {
         let textAt: Double      // wall clock the final transcript was ready
         let endpointMs: Int
         let whisperMs: Int
+        let reason: String      // what ended it: "phrase" ("over"), "key", "endpoint"...
+        /// Ended on purpose by the owner, so a request was sent: "over" or the send key.
+        var sent: Bool { reason == "phrase" || reason == "key" }
     }
 
     private(set) var state = State.off
@@ -37,6 +40,8 @@ final class PushkinHost {
     var onUtterance: ((Utterance) -> Void)?
     /// Every engine event in conversation mode (partial text, first audio, spoken, door...).
     var onEvent: (([String: Any]) -> Void)?
+    /// A request left: "over" or the send key in conversation mode, delivered in door mode.
+    var onSent: ((String) -> Void)?
 
     private var engine: Process?
     private var engineIn: FileHandle?
@@ -219,7 +224,7 @@ final class PushkinHost {
             return detail.isEmpty ? "Pushkin: recording, end with \u{201C}over\u{201D}" : "Pushkin: \(detail)"
         case .followUp: return "Pushkin: listening, no wake word needed"
         case .transcribing: return "Pushkin: transcribing"
-        case .sending: return "Pushkin: sending to the door"
+        case .sending: return "Pushkin: sending"
         case .muted: return "Pushkin: muted"
         case .error: return "Pushkin: \(detail.isEmpty ? "error, see log" : detail)"
         case .starting: return "Pushkin: starting\u{2026}"
@@ -268,6 +273,8 @@ final class PushkinHost {
         env["PUSHKIN_TALKBACK"] = talkback
         env["PUSHKIN_VOICE"] = String(voice)
         env["PUSHKIN_MODE"] = conversation ? "converse" : "door"
+        // Yap plays the sent sound (its own setting and volume), so the engine skips its own.
+        env["PUSHKIN_HOST_SENT_CUE"] = "1"
         if let device = defaults.string(forKey: "pushkinDevice") { env["PUSHKIN_DEVICE"] = device }
         p.environment = env
         let out = Pipe(), err = Pipe(), inp = Pipe()
@@ -356,8 +363,10 @@ final class PushkinHost {
                                   followup: obj["followup"] as? Bool ?? false,
                                   lastVoice: obj["last_voice"] as? Double ?? Date().timeIntervalSince1970,
                                   textAt: obj["text_at"] as? Double ?? Date().timeIntervalSince1970,
-                                  endpointMs: obj["endpoint_ms"] as? Int ?? 0, whisperMs: obj["whisper_ms"] as? Int ?? 0)
-                appendLog("turn \(u.turn) heard (\(u.text.count) chars, endpoint \(u.endpointMs) ms, whisper \(u.whisperMs) ms)\n")
+                                  endpointMs: obj["endpoint_ms"] as? Int ?? 0, whisperMs: obj["whisper_ms"] as? Int ?? 0,
+                                  reason: obj["reason"] as? String ?? "")
+                appendLog("turn \(u.turn) heard (\(u.text.count) chars, endpoint \(u.endpointMs) ms, whisper \(u.whisperMs) ms, by \(u.reason))\n")
+                if u.sent { requestSent(u.text) }
                 onUtterance?(u)
             }
             if event != "partial" && event != "utterance" {
@@ -374,9 +383,11 @@ final class PushkinHost {
             let text = obj["text"] as? String ?? ""
             lastTitle = "Sent: " + (text.count > 60 ? String(text.prefix(60)) + "\u{2026}" : text)
             appendLog("sent (\(text.count) chars, \(obj["wake_to_sent"] ?? "?")s after wake)\n")
-            flash("Sent")
+            requestSent(text)
         case "cancelled":
             appendLog("cancelled: \(obj["reason"] ?? "")\n")
+            // The phone already delivered it: still a send, as far as the owner is concerned.
+            if (obj["reason"] as? String)?.hasPrefix("duplicate") == true { requestSent(obj["text"] as? String ?? "") }
             // Dictation taking over is not news: Yap's own start sound already says so.
             if obj["reason"] as? String != "dictation started" { flash("Cancelled") }
         case "discarded":
@@ -431,6 +442,25 @@ final class PushkinHost {
         "utterance", "partial", "first-audio", "voice-ready", "spoken", "speech-stopped", "followup", "door",
         "voice-done", "cancelled", "discarded", "speaking",
     ]
+
+    /// Sound (if on and audible) and the "Sent" flash, on every send. The sound plays after
+    /// recording stopped; a short "cue" hold keeps it away from the wake detector all the same.
+    private func requestSent(_ text: String) {
+        flash("Sent")
+        hold("cue")
+        let outcome = SentCue.shared.play()
+        switch outcome {
+        case .played(let volume): appendLog(String(format: "sent sound played, volume %.2f\n", volume))
+        case .off: appendLog("sent sound off\n")
+        case .silentOutput(let why): appendLog("sent sound skipped: \(why), showing Sent only\n")
+        case .testSink: appendLog("sent sound to test sink, not played\n")
+        case .failed: appendLog("sent sound failed to play\n")
+        }
+        var wait = 0.0
+        if case .played = outcome { wait = SentCue.shared.duration + 0.05 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.release("cue") }
+        onSent?(text)
+    }
 
     private func flash(_ text: String) {
         flashText = text

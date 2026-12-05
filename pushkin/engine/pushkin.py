@@ -362,6 +362,8 @@ class Cues:
         return path, gain, "ok"
 
     def play(self, name):
+        if name == "sent" and os.environ.get("PUSHKIN_HOST_SENT_CUE") == "1":
+            return  # the host (Yap) plays its own sent sound, with its own setting and volume
         if os.environ.get("PUSHKIN_TTS_SINK"):
             # Test sink: no sound anywhere, the cue is only logged.
             with open(Path(os.environ["PUSHKIN_TTS_SINK"]) / "cues.log", "a") as f:
@@ -734,7 +736,7 @@ class Engine:
     def hold(self, who, at=None):
         with self.hold_lock:
             self.holds.setdefault(who, time.time() if at is None else at)
-        if who != "speech":
+        if who not in ("speech", "cue"):
             # The owner started dictating or a call is being captured: never talk over that.
             self.talker.stop(f"{who} started", cue=False)
         emit(event="hold", who=who)
@@ -746,7 +748,9 @@ class Engine:
                 # Pushkin's own voice leaves a short room tail; a dictation or call, the full one.
                 # In a conversation the owner answers within a second ("No."): the tail after the
                 # voice must not swallow it.
-                tail = min(self.args.hold_tail, self.args.speech_tail) if who == "speech" else self.args.hold_tail
+                # The host's short sent sound ("cue") gets the same short tail.
+                tail = min(self.args.hold_tail, self.args.speech_tail) if who in ("speech", "cue") \
+                    else self.args.hold_tail
                 self.spans.append((start, time.time() if at is None else at, tail))
                 self.spans = self.spans[-20:] if not self.args.file else self.spans
         emit(event="release", who=who)
