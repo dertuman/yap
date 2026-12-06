@@ -48,8 +48,16 @@ rsync -a .models/vosk-model-small-en-us-0.15 .models/vosk-model-en-us-0.22-lgrap
 rsync -a --exclude 'lexicon-*.txt' --exclude '*-zh.*' --exclude '*.tmp' .models/$K "$RT/.models/"
 [[ -x "$RT/.venv/bin/python" ]] || uv venv -q -p 3.12 "$RT/.venv"
 uv pip install -q -p "$RT/.venv" vosk sounddevice numpy sherpa-onnx==2.0.3
-THREAD=$(ls -t "$ROOT"/../../memory/door/*/thread 2>/dev/null | head -1 | xargs cat 2>/dev/null)
-printf '{"thread": "%s"}\n' "$THREAD" > "$RT/config.json"
+# This Mac's door (scripts/door names its folder after the hardware UUID), never the newest of all:
+# another machine's or the cloud twin's door folder syncs in too, and its thread does not exist here
+# (06.12: every message failed with "Thread mcp:launch:... was not found").
+MID=$(ioreg -rd1 -c IOPlatformExpertDevice | awk -F'"' '/IOPlatformUUID/{print tolower(substr($4,1,8))}')
+THREAD=$(cat "$ROOT/../../memory/door/${DOOR_MACHINE:-$MID}/thread" 2>/dev/null)
+if [[ -n "$THREAD" ]] && "$HOME/.t3/bin/t3" thread show "$THREAD" >/dev/null 2>&1; then
+  printf '{"thread": "%s"}\n' "$THREAD" > "$RT/config.json"
+else
+  echo "warning: no door thread for this Mac (memory/door/${DOOR_MACHINE:-$MID}/thread), kept $(cat "$RT/config.json" 2>/dev/null)" >&2
+fi
 
 # Remove the old standalone app: two listeners would both wake on "Pushkin".
 launchctl bootout gui/$(id -u)/$LABEL 2>/dev/null || true

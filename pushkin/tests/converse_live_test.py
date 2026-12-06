@@ -131,6 +131,13 @@ SCENARIOS = [
     ("Escape drops it",
      [("say", "Pushkin. What time [[slnc 2000]] is it?"), ("wait", 1), ("drop",), ("wait", 4)],
      all_of(turn_count(0), log_has("discarded"))),
+    # A turn dropped by mistake (a stray Escape lost a QuickShot request, owner 06.12): its words
+    # are kept, the log says what dropped it, and Send Dropped Words delivers them.
+    ("a dropped turn keeps its words, resend sends them",
+     [("say", "Pushkin. Add a zoom shortcut and aspect ratio guides to QuickShot for YouTube videos."), ("wait", 1),
+      ("drop",), ("until", "dropped turn", 30), ("resend",), ("until", "resend: dropped turn", 10), ("wait", 2)],
+     all_of(turn_count(0), log_has("discarded (dropped) by test"), log_has("dropped turn"),
+            log_has("resend: dropped turn"))),
     ("open next meeting (wake word again)",
      [("say", "Pushkin. What's next on my calendar?"), ("send",), ("until", "conv voice-done", 20), ("wait", 1),
       ("say", "Pushkin. Open my next meeting."), ("send",), ("until", "conv voice-done", 25)],
@@ -258,7 +265,7 @@ def main():
                     with wave.open(str(src)) as w:
                         time.sleep(w.getnframes() / w.getframerate() + 0.3)
                     mark = size(LOG)
-                elif s[0] in ("send", "drop"):
+                elif s[0] in ("send", "drop", "resend"):
                     mark = size(LOG)
                     sh(str(tmp / "post"), s[0])
                 elif s[0] == "check":

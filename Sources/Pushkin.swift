@@ -42,6 +42,10 @@ final class PushkinHost {
     var onEvent: (([String: Any]) -> Void)?
     /// A request left: "over" or the send key in conversation mode, delivered in door mode.
     var onSent: ((String) -> Void)?
+    /// The door thread has the message (true), or it never showed up there (false).
+    var onDelivered: ((Bool, String) -> Void)?
+    /// A dropped turn's words, transcribed after the drop: nothing was sent.
+    var onDropped: ((String) -> Void)?
 
     private var engine: Process?
     private var engineIn: FileHandle?
@@ -138,8 +142,19 @@ final class PushkinHost {
     /// Ends the turn being recorded and sends it, like saying "go ahead" (the Yap hotkey).
     func sendNow() { send("send") }
 
-    /// Throws away the turn being recorded (Escape, the panel's X).
-    func dropTurn() { send("drop") }
+    /// Throws away the turn being recorded (Escape, the panel's X). `by` names which, for the log.
+    func dropTurn(by: String) { send("drop \(by)") }
+
+    /// The last dropped turn's words, if they are still kept (a day): "Send Dropped Words".
+    private(set) var lastDropped: String?
+
+    /// Sends the last dropped turn's words to the door after all.
+    func resendDropped() {
+        lastDropped = nil
+        send("resend")
+        onChange?()
+    }
+
 
     /// Speech outside a turn (a timer going off): the engine's one-shot voice.
     func announce(_ turn: String, _ text: String) { send("say " + text.replacingOccurrences(of: "\n", with: " ")) }
@@ -371,7 +386,8 @@ final class PushkinHost {
             }
             if event != "partial" && event != "utterance" {
                 appendLog("conv \(event) \(obj["turn"] as? String ?? "")"
-                    + (event == "door" ? " ok=\(obj["ok"] as? Bool ?? false)" : "")
+                    + (event == "door" ? " ok=\(obj["ok"] as? Bool ?? false)"
+                        + ((obj["error"] as? String).map { " error=\($0)" } ?? "") : "")
                     + (event == "followup" ? " open=\(obj["open"] as? Bool ?? false)" : "")
                     + (event == "speech-stopped" ? " by=\(obj["by"] as? String ?? "")" : "") + "\n")
             }
@@ -394,8 +410,32 @@ final class PushkinHost {
             let f = DateFormatter()
             f.timeStyle = .short
             lastTitle = "Discarded at \(f.string(from: Date())), nothing sent"
-            appendLog("discarded (\(obj["reason"] ?? ""))\n")
+            let by = obj["by"] as? String ?? ""
+            appendLog("discarded (\(obj["reason"] ?? ""))" + (by.isEmpty ? "" : " by \(by)") + "\n")
             flash("Discarded")
+        case "door" where obj["ok"] as? Bool == false:
+            // Conversation mode's hand-off to the door failed (kept in the outbox, retried later).
+            lastTitle = "NOT sent to Pushkin: " + (obj["error"] as? String ?? "")
+            flash("Not sent")
+            onDelivered?(false, obj["text"] as? String ?? "")
+        case "dropped-text":
+            let text = obj["text"] as? String ?? ""
+            lastDropped = text
+            let f = DateFormatter()
+            f.timeStyle = .short
+            lastTitle = "Dropped at \(f.string(from: Date())): " + (text.count > 50 ? String(text.prefix(50)) + "\u{2026}" : text)
+            appendLog("dropped turn \(obj["turn"] ?? "") kept (\(text.count) chars, by \(obj["by"] ?? ""))\n")
+            onDropped?(text)
+        case "delivered":
+            let ok = obj["ok"] as? Bool ?? false
+            let text = (obj["text"] as? String ?? "")
+            let short = text.count > 50 ? String(text.prefix(50)) + "\u{2026}" : text
+            let f = DateFormatter()
+            f.timeStyle = .short
+            appendLog("delivered \(obj["status"] ?? "") after \(obj["after_s"] ?? "?")s (\(text.count) chars)\n")
+            lastTitle = (ok ? "Pushkin has it, \(f.string(from: Date())): " : "NOT in Pushkin's thread: ") + short
+            flash(ok ? "Delivered" : "Not delivered")
+            onDelivered?(ok, text)
         case "nudge":
             appendLog("nudge after \(obj["after"] ?? "?")s quiet\n")
             detail = "still recording, end with \u{201C}over\u{201D}"
@@ -432,7 +472,10 @@ final class PushkinHost {
         case "error":
             let err = obj["error"] as? String ?? ""
             appendLog("error: \(err)\n")
-            if err.hasPrefix("talk-back") { speaking = false } else { flash("Not sent") }
+            if err.hasPrefix("talk-back") { speaking = false } else {
+                flash("Not sent")
+                if err.hasPrefix("delivery failed") { onDelivered?(false, obj["text"] as? String ?? "") }
+            }
         default: break
         }
         onChange?()

@@ -65,6 +65,14 @@ CHUNK = 1600  # 100 ms
 SUPPORT = Path.home() / "Library/Application Support/PushkinVoice"
 HOME_REPO = Path.home() / "Documents/GitHub"
 T3_BIN = os.environ.get("T3_BIN") or str(Path.home() / ".t3/bin/t3")
+
+
+def t3_env():
+    """The owner's environment for the t3 CLI: never an agent session's (T3CODE_THREAD_ID and
+    the like, inherited when an agent restarted Yap), which sends into that agent's context."""
+    return {k: v for k, v in os.environ.items()
+            if not ((k.startswith("T3CODE_") and k != "T3CODE_HOME") or k.startswith("CLAUDE_CODE_")
+                    or k == "CLAUDECODE")}
 WHISPER_SERVER = "/opt/homebrew/bin/whisper-server"
 WHISPER_CLI = "/opt/homebrew/bin/whisper-cli"
 WHISPER_PORT = int(os.environ.get("PUSHKIN_WHISPER_PORT", "8791"))
@@ -151,6 +159,10 @@ def ends_with_discard_phrase(words, phrases=None):
 # this engine skips its own copy when the phone's already went (rare: it woke late).
 LEDGER = SUPPORT / "voice-ledger.jsonl"
 STATE_FILE = SUPPORT / "voice-state.json"
+# Words of dropped conversation turns (Escape, the panel's X, "scratch that", the length cap),
+# kept a day so a turn dropped by mistake can still be sent. Never sent on their own.
+DROPPED = SUPPORT / "dropped.jsonl"
+DROPPED_KEEP_S = 86400
 VOICE_STOP = set("the and you that this for with have are but not was what like just know don't i'm it's can "
                  "about there they them then would could should because really think want also all any some "
                  "your our out get got one how why when where which who will from into very can't".split())
@@ -222,9 +234,16 @@ def door_thread():
     except (OSError, ValueError):
         pass
     try:
-        files = sorted((HOME_REPO / "memory/door").glob("*/thread"), key=lambda p: p.stat().st_mtime)
-        return files[-1].read_text().strip() if files else None
-    except OSError:
+        # This Mac's folder (scripts/door names it after the hardware UUID), never another machine's.
+        mid = os.environ.get("DOOR_MACHINE")
+        if not mid:
+            out = subprocess.run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True,
+                                 text=True, timeout=5).stdout
+            m = re.search(r'"IOPlatformUUID" = "([0-9A-F-]+)"', out)
+            mid = m.group(1)[:8].lower() if m else None
+        f = HOME_REPO / "memory/door" / mid / "thread" if mid else None
+        return f.read_text().strip() if f and f.exists() else None
+    except (OSError, subprocess.SubprocessError):
         return None
 
 
@@ -545,7 +564,7 @@ class Deliver:
             time.sleep(2.0)
             try:
                 out = subprocess.run([T3_BIN, "thread", "show", "--json", "--messages", "40", thread],
-                                     capture_output=True, text=True, timeout=30)
+                                     capture_output=True, text=True, timeout=30, env=t3_env())
                 j = json.loads(out.stdout)
             except Exception as e:
                 log(f"talkback: thread show failed: {e}")
@@ -575,7 +594,7 @@ class Deliver:
             return "no door thread found"
         try:
             done = subprocess.run([T3_BIN, "thread", "send", thread, "-"], input=msg, capture_output=True,
-                                  text=True, timeout=60)
+                                  text=True, timeout=60, env=t3_env())
             if done.returncode == 0:
                 return None
             err = (done.stderr or done.stdout).strip()[:200]
@@ -585,6 +604,30 @@ class Deliver:
         with open(self.outbox, "a") as f:
             f.write(json.dumps({"t": time.time(), "text": msg}) + "\n")
         return err
+
+    def confirm(self, text, timeout=900, stop=lambda: False):
+        """Watches the door thread until the message `text` was sent as is in it. Returns
+        "started" (the door took it up), "queued" (in the thread, the door is busy with an earlier
+        turn: it gets it next) or None (never showed up within `timeout`). Local state only."""
+        msg = f"Voice: {text}".strip()
+        thread = door_thread()
+        if self.dry_run or not thread:
+            return None
+        end, wait = time.time() + timeout, 1.0
+        while time.time() < end and not stop():
+            time.sleep(wait)
+            wait = min(wait * 1.5, 15.0)
+            try:
+                out = subprocess.run([T3_BIN, "thread", "show", "--json", "--messages", "40", thread],
+                                     capture_output=True, text=True, timeout=30, env=t3_env())
+                msgs = json.loads(out.stdout).get("messages") or []
+            except Exception as e:
+                log(f"confirm: thread show failed: {e}")
+                continue
+            mine = [m for m in msgs if m.get("role") == "user" and (m.get("text") or "").strip() == msg]
+            if mine:
+                return "started" if mine[-1].get("runId") else "queued"
+        return None
 
     def retry_outbox(self):
         if self.dry_run or not self.outbox.exists():
@@ -620,6 +663,7 @@ class Engine:
         self.followup_pending = 0.0   # seconds of follow-up to open once the voice finishes
         self.send_now = False         # the host's "send" (Yap hotkey, panel Send) ends the turn being recorded
         self.drop_now = False         # the host's "drop" (Escape, panel X) throws it away
+        self.drop_by = ""             # which of them: logged, so a lost turn can be traced
         self.fu = None                # free recognizer listening during a follow-up window
         # Holds: who -> start time while held; spans: (start, end) of past holds, end + tail
         # still suppresses. Live times are capture wall clock, file mode is file seconds.
@@ -717,8 +761,11 @@ class Engine:
                 emit(event="notice", log=f"mode {self.mode}")
             elif c == "send":
                 self.send_now = True
-            elif c == "drop":
+            elif c == "drop" or c.startswith("drop "):
+                self.drop_by = c[5:].strip() or "host"
                 self.drop_now = True
+            elif c == "resend":
+                threading.Thread(target=self.resend_dropped, daemon=True).start()
             elif c.startswith("speak-end "):
                 self.talker.stream_end(c.split()[1])
             elif c.startswith("speak "):
@@ -970,10 +1017,65 @@ class Engine:
         if not self.args.dry_run:
             ledger_add("mac", text)
         emit(event="door", ok=True, text=text)
+        self.confirm_later(text)
         why = None if self.talkback == "off" else talkback.wants_reply(text) or \
             ("all" if self.talkback == "all" else None)
         if why and not self.args.dry_run:
             self.talker.await_reply(text, why)
+
+    def confirm_later(self, text):
+        """The owner sees when a message reached the door, or that it did not (event "delivered")."""
+        if self.args.dry_run:
+            return
+
+        def run():
+            t0 = time.time()
+            got = self.deliver.confirm(text, self.args.confirm_timeout, stop=lambda: not self.running)
+            if self.running:
+                emit(event="delivered", ok=got is not None, status=got or "missing", text=text,
+                     after_s=round(time.time() - t0, 1))
+        threading.Thread(target=run, daemon=True).start()
+
+    def keep_dropped(self, pcm, turn, by):
+        try:
+            text = clean_transcript(self.whisper.transcribe(pcm))
+        except Exception as e:
+            emit(event="notice", log=f"dropped turn {turn}: transcription failed: {e}")
+            return
+        if len(re.sub(r"\W", "", text)) < 2:
+            return
+        try:
+            SUPPORT.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            rows = [json.loads(l) for l in DROPPED.read_text().splitlines() if l.strip()] if DROPPED.exists() else []
+            rows = [x for x in rows if now - x.get("t", 0) < DROPPED_KEEP_S][-19:]
+            rows.append({"t": round(now, 3), "turn": turn, "by": by, "text": text})
+            DROPPED.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows))
+        except OSError as e:
+            log(f"dropped: write failed: {e}")
+        emit(event="dropped-text", turn=turn, by=by, text=text)
+
+    def resend_dropped(self):
+        """The last dropped turn's words go to the door after all (menu: Send Dropped Words)."""
+        try:
+            rows = [json.loads(l) for l in DROPPED.read_text().splitlines() if l.strip()]
+        except (OSError, ValueError):
+            rows = []
+        rows = [x for x in rows if time.time() - x.get("t", 0) < DROPPED_KEEP_S and not x.get("resent")]
+        if not rows:
+            emit(event="notice", log="resend: no dropped words to send", flash="Nothing to send")
+            return
+        last = rows[-1]
+        try:
+            all_rows = [json.loads(l) for l in DROPPED.read_text().splitlines() if l.strip()]
+            for x in all_rows:
+                if x.get("t") == last["t"]:
+                    x["resent"] = round(time.time(), 3)
+            DROPPED.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in all_rows))
+        except (OSError, ValueError):
+            pass
+        emit(event="notice", log=f"resend: dropped turn {last.get('turn')} ({len(last['text'])} chars)")
+        self.to_door(last["text"])
 
     def speculate(self, spec, pcm):
         """Whisper on the turn so far. Shown live as the partial text (the same engine, prompt and
@@ -1142,6 +1244,7 @@ class Engine:
         echo_until = 0.0  # our own cue, heard back by the mic, is not the owner talking
         spec = None  # converse: whisper started early on a short pause, used if nothing follows
         self.send_now = self.drop_now = False
+        self.drop_by, drop_by = "", ""
         for t, chunk in source:
             if not self.running or self.muted:
                 return
@@ -1205,12 +1308,12 @@ class Engine:
                     end_reason = "key"
                     break
                 if self.drop_now:
-                    end_reason = "dropped"
+                    end_reason, drop_by = "dropped", self.drop_by or "host"
                     break
                 # One spoken exception (owner, 01.12 23:02): "scratch that" as the last words drops
                 # the turn and stops listening. Only this phrase: it is rare in normal speech.
                 if body and ends_with_discard_phrase(seen, ["scratch that"]) and silent_for >= 0.6:
-                    end_reason = "dropped"
+                    end_reason, drop_by = "dropped", "scratch that"
                     break
                 # And "over" (or "over and out", "roger") as the last words sends it (owner, 01.12 23:20).
                 if body and ends_with_end_phrase(seen) and silent_for >= 0.6:
@@ -1226,7 +1329,7 @@ class Engine:
                         end_reason = "phrase"
                         break
                     if why == "discard phrase":
-                        end_reason = "dropped"
+                        end_reason, drop_by = "dropped", "scratch that (whisper)"
                         break
                 if followup and body and len(body) <= 4 and silent_for >= 0.6:
                     # Only the confirm gate opens a follow-up: its short yes or no ends on a pause.
@@ -1291,11 +1394,17 @@ class Engine:
         t_end = time.time()
         self.set_state("transcribing", reason=end_reason)
         if converse and end_reason in ("dropped", "max length"):
+            # Nothing is sent, but the words are kept (transcribed in the background, the audio
+            # gone after): a turn dropped by a stray Escape was lost for good (owner, 06.12).
+            pcm = np.concatenate(audio) if audio and heard_speech else None
             audio.clear()
             if turn:
                 self.talker.stream_cancel(turn)
             self.cues.play("discard")
-            emit(event="discarded", reason=end_reason, turn=turn)
+            emit(event="discarded", reason=end_reason, by=drop_by or end_reason, turn=turn)
+            if pcm is not None and len(pcm) >= RATE:
+                threading.Thread(target=self.keep_dropped, args=(pcm, turn, drop_by or end_reason),
+                                 daemon=True).start()
             return
         if end_reason == "nothing said":
             if turn:
@@ -1359,6 +1468,7 @@ class Engine:
             emit(event="error", error=f"delivery failed, kept in outbox: {err}", text=text)
             return
         self.cues.play("sent")
+        self.confirm_later(text)
         why = None if self.talkback == "off" else talkback.wants_reply(text) or \
             ("all" if self.talkback == "all" else None)
         emit(event="sent", text=text, raw=raw, reason=end_reason, wake_at=round(wake_pos, 2),
@@ -1819,6 +1929,8 @@ def main():
     ap.add_argument("--voice", type=int, default=int(os.environ.get("PUSHKIN_VOICE") or talkback.DEFAULT_VOICE),
                     help="Kokoro speaker id (see talkback.VOICES)")
     ap.add_argument("--reply-timeout", type=float, default=1800.0, help="seconds to wait for the door's reply")
+    ap.add_argument("--confirm-timeout", type=float, default=900.0,
+                    help="seconds to watch the door thread for a sent message before calling it missing")
     ap.add_argument("--t3-bin", help="t3 CLI to use (tests point this at a fake)")
     ap.add_argument("--spool", type=Path, default=SUPPORT / "speak.jsonl",
                     help="bin/pushkin-say writes items to read aloud here")

@@ -53,10 +53,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             overlay.hide(after: 2.5)
         }
         conversation?.overlay.onSend = { [weak self] in self?.sendPushkinTurn() }
-        conversation?.overlay.onDrop = { [weak self] in self?.dropPushkinTurn() }
+        conversation?.overlay.onDrop = { [weak self] in self?.dropPushkinTurn(by: "panel") }
+        pushkin.onDelivered = { [weak self] ok, text in self?.showDelivery(ok: ok, text: text) }
+        pushkin.onDropped = { [weak self] text in
+            guard let overlay = self?.conversation?.overlay else { return }
+            overlay.show(heard: text, answer: "Dropped, nothing sent. Pushkin menu: Send Dropped Words", state: .idle)
+            overlay.hide(after: 8)
+        }
         // Escape cancels a request being recorded. Seen, not swallowed: the front app gets it too.
         escMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            if e.keyCode == 53 { DispatchQueue.main.async { self?.dropPushkinTurn() } }
+            if e.keyCode == 53 { DispatchQueue.main.async { self?.dropPushkinTurn(by: "escape") } }
         }
         // Silent tests press Send and Cancel through the same path as the hotkey and Escape.
         let dnc = DistributedNotificationCenter.default()
@@ -64,7 +70,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.sendPushkinTurn()
         }
         dnc.addObserver(forName: .init("com.alexk.yap.pushkin.drop"), object: nil, queue: .main) { [weak self] _ in
-            self?.dropPushkinTurn()
+            self?.dropPushkinTurn(by: "test")
+        }
+        dnc.addObserver(forName: .init("com.alexk.yap.pushkin.resend"), object: nil, queue: .main) { [weak self] _ in
+            self?.pushkin.resendDropped()
         }
         pushkin.start()
     }
@@ -275,9 +284,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         conversation?.overlay.show(heard: nil, answer: "Sending", state: .working)
     }
 
-    private func dropPushkinTurn() {
+    private func dropPushkinTurn(by: String) {
         guard pushkinRecording else { return }
-        pushkin.dropTurn()
+        pushkin.dropTurn(by: by)
+    }
+
+    /// Every message to the door ends in one of two visible outcomes: "Pushkin has it" on the
+    /// panel, or a notification that stays in Notification Centre when it never reached the thread.
+    private func showDelivery(ok: Bool, text: String) {
+        if let overlay = conversation?.overlay {
+            overlay.show(heard: nil, answer: ok ? "Pushkin has it" : "Not delivered to Pushkin", state: .idle)
+            overlay.hide(after: ok ? 2.5 : 8)
+        }
+        if !ok { Notify.post(title: "Pushkin did not get your message", body: text) }
     }
 
     private func beginRecording() {
@@ -392,6 +411,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stop.target = self
             menu.addItem(stop)
         }
+        if pushkin.lastDropped != nil {
+            let resend = NSMenuItem(title: "Send Dropped Words", action: #selector(resendPushkinDropped), keyEquivalent: "")
+            resend.target = self
+            resend.toolTip = pushkin.lastDropped
+            menu.addItem(resend)
+        }
         let hour = NSMenuItem(title: "Mute for 1 Hour", action: #selector(mutePushkinHour), keyEquivalent: "")
         hour.target = self
         menu.addItem(hour)
@@ -434,6 +459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func setPushkinVoice(_ sender: NSMenuItem) { pushkin.voice = sender.tag }
     @objc private func stopPushkinSpeaking() { pushkin.stopSpeaking() }
     @objc private func mutePushkinHour() { pushkin.muteForAnHour() }
+    @objc private func resendPushkinDropped() { pushkin.resendDropped() }
     @objc private func openPushkinLog() { pushkin.openLog() }
 
     @objc private func toggleHistory() {
