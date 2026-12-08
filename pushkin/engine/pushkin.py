@@ -1614,8 +1614,7 @@ class Talker:
                     log(f"voice learned {ev.get('new')} words ({ev.get('why')}) in {ev.get('took')}s")
                 elif kind == "sentence":
                     lead = float(ev.get("lead") or 0)
-                    self.sched.append((time.time() + lead, np.asarray(ev.get("env") or [], dtype=np.float32)))
-                    self.sched = self.sched[-3:]
+                    self.add_sched(time.time() + lead, ev.get("env"), ev.get("bands"))
                     if first is None:
                         first = time.time() + lead
                         emit(event="first-audio", turn=turn, at=round(first, 3))
@@ -1683,9 +1682,7 @@ class Talker:
                     ev = json.loads(line)
                     if ev.get("event") == "sentence":
                         # heard `lead` (the output stream's latency) after this line
-                        self.sched.append((time.time() + float(ev.get("lead") or 0),
-                                           np.asarray(ev.get("env") or [], dtype=np.float32)))
-                        self.sched = self.sched[-3:]
+                        self.add_sched(time.time() + float(ev.get("lead") or 0), ev.get("env"), ev.get("bands"))
                         emit(event="sentence", i=ev["i"], at=ev.get("at"), dur=ev.get("dur"))
             self.proc.wait()
         except Exception as ex:
@@ -1730,113 +1727,246 @@ class Talker:
     STOP_RE = re.compile(r"\b(?:stop\w*|quiet|sh+|shush|hush|enough|silence|cancel|" + PUSHKIN_WORD[3:-1] +
                          r"|kuskin|pushkin)\b", re.I)
     NEAR_STOP_RE = re.compile(r"st[aou](?:p|ck|lk|k|b|pped)s?|top|talk|shhh*|quite|enuff", re.I)
-    # Tuned in tests/talkback_test.py part 4: no false stops on the voice's own echo, a few brief
-    # pauses (about 1 in 5 replies, ~1 s), "stop" caught when said 6 dB or more over the echo.
-    BARGE_CHUNKS = 1      # 100 ms of excess energy
-    ECHO_MARGIN = 1.2     # mic this many times louder than the echo can explain
-    GAIN_PCT = 80         # echo gain: this percentile of mic / voice loudness
+    # Tuned in tests/talkback_test.py part 4: zero false pauses on the voice's own echo (including
+    # speaker EQ coloring and BlackHole/VolKnob latency), "stop" caught when said 6 dB or more
+    # over the echo.
+    BARGE_CHUNKS = 2      # 200 ms of sustained excess energy (rejects single-syllable echo spikes)
+    ECHO_MARGIN = 1.20    # mic this many times louder than the calibrated 90th-pct echo envelope
+    BAND_MARGIN = 2.5     # mid/high-band excess (e.g. "Stop"/"Shh" over a low vowel), when m > pred
+    GAIN_PCT = 90         # upper-envelope echo gain percentile (same scale as predicted())
+    LAG_MAX = 0.80        # max playback + virtual-audio + room latency to search, seconds
     CHECK_MAX = 1.8       # seconds of audio after the pause that whisper reads at most
     CHECK_QUIET = 0.7     # or until this much quiet once the owner stopped talking
 
     def reset_listener(self, say=""):
-        self.stopped_by, self.text = None, say
-        self.spoken_words = set(re.findall(r"[a-z]+", say.lower()))
-        self.sched = []                   # (wall time playback starts, loudness per 100 ms)
-        self.ratios = deque(maxlen=80)    # mic / voice loudness while the voice is loud: echo gain
-        self.floor = deque(maxlen=80)     # mic loudness while the voice is silent
-        self.pre = deque(maxlen=4)
-        self.excess = 0
-        self.check = None
-        self.cooldown = 0.0
-        self.barge_ins = 0
-        self.now = 0.0
-        self.hist = deque(maxlen=40)      # (t, mic loudness) for the latency estimate
-        self.frames = 0
-        self.lag = 0.1
+        if not hasattr(self, "barge_lock"):
+            self.barge_lock = threading.Lock()
+        with self.barge_lock:
+            self.stopped_by, self.text = None, say
+            self.spoken_words = set(re.findall(r"[a-z]+", say.lower()))
+            self.sched = []                   # (wall time playback starts, env, bands_or_None)
+            self.ratios = deque(maxlen=80)    # mic / active voice loudness: broadband echo gain
+            self.band_ratios = [deque(maxlen=80) for _ in range(len(talkback.BANDS))]
+            self.floor = deque(maxlen=80)     # mic loudness while the voice is silent
+            self.pre = deque(maxlen=4)
+            self.excess = 0
+            self.check = None
+            self.cooldown = 0.0
+            self.barge_ins = 0
+            self.now = 0.0
+            self.hist = deque(maxlen=60)      # (t, m, mb) for latency + clean gain recompute
+            self.frames = 0
+            self.lag = getattr(self, "last_lag", 0.15)
+            self.lag_locked = False
+            self.echo_boost = 1.0
+
+    def add_sched(self, start, env, bands=None):
+        arr_env = np.asarray(env or [], dtype=np.float32)
+        arr_bands = np.asarray(bands, dtype=np.float32) if bands else None
+        with self.barge_lock:
+            self.sched.append((start, arr_env, arr_bands))
+            self.sched = self.sched[-16:]
 
     def ref_frame(self, t):
         """The voice's loudness at playback time t (0 between and after sentences)."""
-        for start, env in reversed(self.sched):
+        for item in reversed(self.sched):
+            start, env = item[0], item[1]
             i = int((t - start) / 0.1)
             if 0 <= i < len(env):
                 return float(env[i])
         return 0.0
 
-    def predicted(self, t):
+    def ref_bands_frame(self, t):
+        """3-band voice loudness at playback time t, or None if bands were not sent."""
+        for item in reversed(self.sched):
+            if len(item) < 3 or item[2] is None:
+                continue
+            start, bands = item[0], item[2]
+            i = int((t - start) / 0.1)
+            if 0 <= i < len(bands):
+                return bands[i]
+        return None
+
+    def predicted(self, t, lag=None):
         """Loudness the echo can have in the chunk captured over [t - 0.1, t]: the voice played
         `lag` earlier, smeared by about 200 ms of room."""
-        c = t - 0.05 - self.lag
+        c = t - 0.05 - (self.lag if lag is None else lag)
         return max(self.ref_frame(c + d) for d in (-0.2, -0.1, 0.0, 0.1))
+
+    def predicted_bands(self, t, lag=None):
+        """Per-band max reference loudness over the same smear window, or None if unavailable."""
+        c = t - 0.05 - (self.lag if lag is None else lag)
+        out = None
+        for d in (-0.2, -0.1, 0.0, 0.1):
+            b = self.ref_bands_frame(c + d)
+            if b is not None:
+                out = b.copy() if out is None else np.maximum(out, b)
+        return out
+
+    def active_ref(self, t, lag):
+        """Tight-window reference loudness for gain calibration (no trailing-silence dilution)."""
+        c = t - 0.05 - lag
+        return max(self.ref_frame(c), self.ref_frame(c - 0.1))
+
+    def active_bands(self, t, lag):
+        c = t - 0.05 - lag
+        b0, b1 = self.ref_bands_frame(c), self.ref_bands_frame(c - 0.1)
+        if b0 is None and b1 is None:
+            return None
+        if b0 is None:
+            return b1
+        if b1 is None:
+            return b0
+        return np.maximum(b0, b1)
+
+    def _record_echo_sample(self, t, m, mb):
+        """Record echo gain ratios only while the voice is actively speaking at `t - lag`,
+        normalized against the exact same `predicted()` scale used at detection time."""
+        r_act = self.active_ref(t, self.lag)
+        if r_act <= 0.04:
+            return
+        p = self.predicted(t)
+        if p > 0.03:
+            self.ratios.append(m / p)
+        rb_act = self.active_bands(t, self.lag)
+        pb = self.predicted_bands(t)
+        if rb_act is not None and pb is not None and mb is not None:
+            for k in range(len(self.band_ratios)):
+                if rb_act[k] > 0.008 and pb[k] > 0.008:
+                    self.band_ratios[k].append(mb[k] / float(pb[k]))
+
+    def _recompute_ratios(self):
+        """Re-derive echo gain ratios from recent history at the current lag so pre-lag samples
+        never poison the gain estimate."""
+        self.ratios.clear()
+        for br in self.band_ratios:
+            br.clear()
+        for th, mh, mbh in self.hist:
+            self._record_echo_sample(th, mh, mbh)
 
     def update_lag(self):
         """Playback plus capture latency, from how the mic's loudness follows the voice's."""
         h = list(self.hist)
-        lm = np.log(np.array([m for _, m in h]) + 1e-4)
+        lm = np.log(np.array([m for _, m, _ in h]) + 1e-4)
+        if lm.std() < 1e-6:
+            return
         best, best_c = self.lag, -2.0
-        for lag in np.arange(0.0, 0.55, 0.05):
-            r = np.array([self.ref_frame(t - 0.05 - lag) for t, _ in h])
-            if (r > 0.02).sum() < 8 or lm.std() < 1e-6:
+        for lag in np.arange(0.0, self.LAG_MAX + 0.01, 0.05):
+            r = np.array([self.ref_frame(t - 0.05 - lag) for t, _, _ in h])
+            if (r > 0.02).sum() < 7:
                 continue
-            c = float(np.corrcoef(lm, np.log(r + 1e-4))[0, 1])
-            if c > best_c:
-                best, best_c = float(lag), c
-        self.lag = best
+            lr = np.log(r + 1e-4)
+            if lr.std() < 1e-6:
+                continue
+            c = float(np.corrcoef(lm, lr)[0, 1])
+            if c > best_c + 0.02:
+                best, best_c = float(round(lag, 2)), c
+        if best_c > 0.50:
+            changed = abs(best - self.lag) >= 0.04 or not self.lag_locked
+            self.lag = best
+            self.last_lag = best
+            self.lag_locked = True
+            if changed:
+                self._recompute_ratios()
+
+    def _pred_echo(self, t):
+        """Calibrated echo RMS bound at time t (combining broadband and 3-band models)."""
+        echo = self.predicted(t)
+        gain = float(np.percentile(self.ratios, self.GAIN_PCT)) if self.ratios else 0.0
+        pred = gain * echo
+        pb = self.predicted_bands(t)
+        pred_bands = None
+        if pb is not None:
+            pred_bands = []
+            for k, br in enumerate(self.band_ratios):
+                gk = float(np.percentile(br, self.GAIN_PCT)) if len(br) >= 3 else gain
+                pred_bands.append(gk * float(pb[k]) * self.echo_boost)
+            pred_3b = float(np.sqrt(sum(v * v for v in pred_bands)))
+            pred = max(pred * self.echo_boost, pred_3b)
+        else:
+            pred = pred * self.echo_boost
+        return echo, pred, pred_bands
 
     def listen(self, t, chunk):
         x = chunk.astype(np.float32) / 32768
         m = float(np.sqrt(np.mean(x * x))) + 1e-6
-        self.now = t
-        if self.check is not None:
-            self.collect(t, chunk, m)
-            return
+        mb = talkback.band_rms(x, RATE)
+        pcm_to_check = None
+        with self.barge_lock:
+            self.now = t
+            if self.check is not None:
+                pcm_to_check = self.collect(t, chunk, m)
+            else:
+                self._listen_locked(t, chunk, m, mb)
+        if pcm_to_check is not None:
+            self.run_check(pcm_to_check)
+
+    def _listen_locked(self, t, chunk, m, mb):
         self.pre.append(chunk)
-        self.hist.append((t, m))
-        self.frames += 1
-        if self.frames % 5 == 0 and len(self.hist) >= 15:
-            self.update_lag()
-        echo = self.predicted(t)
-        if echo > 0.03:
-            self.ratios.append(m / echo)
-        elif echo < 0.003:
+        if not self.sched:
+            # Playback has not started yet (model rendering or cue tail): only learn room floor.
             self.floor.append(m)
-        if t < self.cooldown:
             return
-        floor = float(np.median(self.floor)) if self.floor else 0.002
-        if len(self.ratios) < 4:
-            # echo gain not known yet (the first sentence is still rendering): only a burst while
-            # nothing is playing counts
-            loud = echo < 0.003 and m > 4 * floor and m > 0.02
+        if t < self.cooldown:
+            self.excess = 0
+            return
+        # Wide-lag check tells whether the voice could possibly be in the room right now.
+        any_echo = max(self.ref_frame(t - 0.05 - d) for d in np.arange(0.0, self.LAG_MAX + 0.16, 0.1))
+        floor = float(np.median(self.floor)) if self.floor else 0.001
+        first_start = self.sched[0][0]
+        elapsed = t - first_start
+        heard_room = any(mh > 0.008 for _, mh, _ in self.hist)
+        # Wait until lag + all echo bands calibrate (up to 1.5 s if speakers are audible in the
+        # room, or 0.8 s if the mic hears only noise floor, i.e. headphones).
+        min_rat = 10 if heard_room else 6
+        warming = (len(self.ratios) < min_rat) or (not self.lag_locked and elapsed < (1.5 if heard_room else 0.8))
+        if warming:
+            # Echo gain / latency not calibrated yet: only trigger if the voice is silent
+            # across every possible lag (headphones or a pause between sentences).
+            loud = any_echo < 0.003 and m > 4 * floor and m > 0.02
+            pred = 0.0
         else:
-            gain = float(np.percentile(self.ratios, self.GAIN_PCT))
-            loud = m > self.ECHO_MARGIN * gain * echo + 4 * floor and m > 0.012
+            _, pred, pred_bands = self._pred_echo(t)
+            loud = m > self.ECHO_MARGIN * pred + 4 * floor and m > 0.012
+            if not loud and pred_bands is not None and mb is not None and m > pred and m > 0.012:
+                # A spectrally distinct interruption ("Stop" in mid band, "Shh" in high band)
+                # stands out cleanly above Pushkin's echo in that band when total level > pred.
+                loud = any(len(self.band_ratios[k]) >= 5
+                           and mb[k] > self.BAND_MARGIN * pred_bands[k] + 4 * floor and mb[k] > 0.012
+                           for k in range(1, len(pred_bands)))
+        # Only feed echo-model calibration from non-excess frames so the owner's own first 100 ms
+        # frame never inflates `gain` and masks the second frame.
+        if not loud and self.excess == 0:
+            self.hist.append((t, m, mb))
+            self.frames += 1
+            if len(self.hist) >= 10 and (not self.lag_locked or self.frames % 5 == 0):
+                self.update_lag()
+            self._record_echo_sample(t, m, mb)
+            if (self.predicted(t) if self.lag_locked else any_echo) < 0.003:
+                self.floor.append(m)
         self.excess = self.excess + 1 if loud else 0
         if self.excess >= self.BARGE_CHUNKS:
             self.excess = 0
             self.barge_ins += 1
             self.control("pause")
+            trig_ratio = m / max(pred / max(self.echo_boost, 1e-6), 1e-6) if pred > 4 * floor else 0.0
             self.check = {"t": t, "chunks": list(self.pre)[-3:], "quiet": 0, "spoke": True,
-                          "quiet_level": max(6 * floor, 0.008)}
-            gain = float(np.percentile(self.ratios, self.GAIN_PCT)) if self.ratios else 0.0
-            emit(event="barge-in", level=round(m, 4), echo=round(gain * echo, 4), lag=self.lag)
+                          "quiet_level": max(6 * floor, 0.008),
+                          "had_echo": pred > 4 * floor,
+                          "trig_ratio": trig_ratio}
+            emit(event="barge-in", level=round(m, 4), echo=round(pred, 4), lag=round(self.lag, 2))
 
     def collect(self, t, chunk, m):
         c = self.check
         if c.get("done"):
-            return
+            return None
         c["chunks"].append(chunk)
         c["quiet"] = c["quiet"] + 1 if m < c["quiet_level"] else 0
         after = t - c["t"]
-        # The voice is paused: if the mic falls silent at once, the burst was its own echo. The
-        # owner's word goes on past the pause. Resume within 0.3 s, no transcription.
-        if 0.05 < after <= 0.35 and m >= c["quiet_level"]:
-            c["loud_after"] = c.get("loud_after", 0) + 1
-        if 0.3 <= after < 0.4 and not c.get("loud_after"):
+        if after >= self.CHECK_MAX or (after >= 0.5 and c["quiet"] * CHUNK / RATE >= self.CHECK_QUIET):
             c["done"] = True
-            self.resume("", quick=True)
-            return
-        if after >= self.CHECK_MAX or (after >= 0.6 and c["quiet"] * CHUNK / RATE >= self.CHECK_QUIET):
-            c["done"] = True
-            self.run_check(np.concatenate(c["chunks"]))
+            return np.concatenate(c["chunks"])
+        return None
 
     def run_check(self, pcm):
         threading.Thread(target=self.decide, args=(pcm,), daemon=True).start()
@@ -1856,16 +1986,32 @@ class Talker:
             hits = words
         if hits:
             self.stop(f"heard \"{heard}\"")
-            self.check = None
+            with self.barge_lock:
+                self.check = None
         else:
             self.resume(heard)
 
     def resume(self, heard, quick=False):
+        with self.barge_lock:
+            self._resume_locked(heard, quick=quick)
+
+    def _resume_locked(self, heard, quick=False):
+        c = self.check
+        if c is None:
+            return
         emit(event="barge-in-resumed", heard=heard, quick=quick)
+        # If a false barge-in happened on our own speaker echo (quick silence, empty transcript,
+        # or words matching what Pushkin was speaking), adapt echo_boost upward so the same reply
+        # cannot get stuck pausing over and over.
+        heard_words = {w for w in re.findall(r"[a-z]+", heard.lower()) if len(w) >= 3}
+        echo_like = quick or not heard_words or bool(heard_words & self.spoken_words) or c.get("trig_ratio", 0.0) < 2.2
+        if c.get("had_echo") and echo_like:
+            self.echo_boost = min(3.0, max(self.echo_boost * 1.25, c.get("trig_ratio", 1.0) * 1.15))
         # the voice lost the paused time: its loudness schedule moves on by as much
-        paused = self.now - self.check["t"]
-        self.sched = [(start + paused, env) for start, env in self.sched]
-        self.cooldown = self.now + 1.0
+        paused = self.now - c["t"]
+        self.sched = [(item[0] + paused,) + item[1:] for item in self.sched]
+        self.hist.clear()
+        self.cooldown = self.now + 1.2
         self.check = None
         self.control("resume")
 

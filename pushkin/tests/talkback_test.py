@@ -210,11 +210,29 @@ def active_rms(x):
 def echo_path(x, path):
     """What the mic hears of the voice. loopback: the BlackHole test rig (exact, full level);
     room: laptop speakers into the laptop mic (quieter, 60 ms late, smeared by the room);
+    volknob: MacBook speakers behind BlackHole + VolKnob EQ (250 ms late, steep speaker EQ);
+    near_mic: loud MacBook speakers right by the mic (150 ms late, EQ, ~0.12 RMS);
     headphones: nothing."""
     if path == "loopback":
         return x
     if path == "headphones":
         return np.zeros_like(x)
+    if path in ("volknob", "near_mic"):
+        f = np.fft.rfftfreq(len(x), 1 / 16000)
+        H = np.ones_like(f)
+        H[f < 400] *= 0.08
+        H[(f >= 400) & (f < 1200)] *= 0.4
+        H[(f >= 1200) & (f < 4000)] *= 2.5
+        H[f >= 4000] *= 0.5
+        y = np.fft.irfft(np.fft.rfft(x) * H, n=len(x))
+        rng = np.random.default_rng(11)
+        ir = rng.normal(0, 1, 2400) * np.exp(-np.arange(2400) / 550)
+        ir[0] += 3.0
+        y = np.convolve(y, ir / np.sqrt(np.sum(ir ** 2)))[:len(x)]
+        target = 0.12 if path == "near_mic" else 0.024
+        y = y * (target / max(active_rms(y) / 32768.0, 1e-6))
+        d = int((150 if path == "near_mic" else 250) * 16)
+        return np.concatenate([np.zeros(d), y])[:len(x)]
     rng = np.random.default_rng(7)
     ir = rng.normal(0, 1, 2400) * np.exp(-np.arange(2400) / 500)
     ir[0] += 6
@@ -254,7 +272,8 @@ class SimTalker:
         gap = np.zeros(4800)
         ref = np.concatenate([np.concatenate([s, gap]) for s in sentences])
         starts = np.cumsum([0] + [len(s) + len(gap) for s in sentences])[:-1]
-        envs = [np.array(talkback.envelope(s / 32768 * 1.0, 16000), dtype=np.float32) for s in sentences]
+        envs = [talkback.envelope(s / 32768 * 1.0, 16000) for s in sentences]
+        bands = [talkback.band_envelope(s / 32768 * 1.0, 16000) for s in sentences]
         echo = echo_path(ref, path)
         rng = np.random.default_rng(3)
         pos, k, i = 0, 0, 0
@@ -265,7 +284,7 @@ class SimTalker:
                 e = np.zeros(1600)
             else:
                 while k < len(starts) and pos >= starts[k]:
-                    t.sched.append((now - 0.1 - (pos - starts[k]) / 16000, envs[k]))
+                    t.add_sched(now - 0.1 - (pos - starts[k]) / 16000, envs[k], bands[k])
                     k += 1
                 e = echo[pos:pos + 1600]
                 e = np.pad(e, (0, 1600 - len(e)))
@@ -299,10 +318,11 @@ def part4():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         voices = {(sid, r): tts_16k(r, sid, tmp) for sid in (3, 26) for r in replies}
-        for path in ("loopback", "room"):
+        for path in ("loopback", "room", "volknob", "near_mic", "headphones"):
             for (sid, r), sents in voices.items():
                 out = sim.run(sents, r, path)
-                res.append(check(not out["stopped"], f"[{path}] voice {sid} never stops itself: {r[:44]!r}",
+                ok = not out["stopped"] and out["barge_ins"] == 0
+                res.append(check(ok, f"[{path}] voice {sid} never cuts itself off: {r[:44]!r}",
                                  f"barge-ins {out['barge_ins']}" + (f", stopped by {out['by']}" if out["stopped"] else "")))
         sents = voices[(3, replies[0])]
         for path in ("loopback", "room", "headphones"):

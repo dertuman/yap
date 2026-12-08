@@ -364,6 +364,27 @@ def write_wav(path, x, rate):
         w.writeframes((np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes())
 
 
+BANDS = ((80, 600), (600, 2000), (2000, 7500))
+
+
+def band_rms(seg, rate):
+    """RMS loudness in low / mid / high speech bands so speaker-to-mic EQ coloring does not look
+    like a second speaker talking over Pushkin."""
+    import numpy as np
+    n = len(seg)
+    if n < 8:
+        return [0.0, 0.0, 0.0]
+    spec = np.abs(np.fft.rfft(seg)) ** 2
+    # Parseval: sum(|X[k]|^2 * w[k]) / n^2 == mean(x^2)
+    w = np.full(len(spec), 2.0, dtype=np.float64)
+    w[0] = 1.0
+    if n % 2 == 0:
+        w[-1] = 1.0
+    p = (spec * w) / (n * n)
+    freqs = np.fft.rfftfreq(n, 1.0 / rate)
+    return [round(float(np.sqrt(np.sum(p[(freqs >= lo) & (freqs < hi)]))), 4) for lo, hi in BANDS]
+
+
 def envelope(x, rate, step=0.1):
     """RMS loudness per 100 ms: the engine compares the mic against it to tell its own voice
     coming back from the speakers apart from the owner talking over it."""
@@ -371,6 +392,13 @@ def envelope(x, rate, step=0.1):
     n = int(rate * step)
     frames = len(x) // n + (1 if len(x) % n else 0)
     return [round(float(np.sqrt(np.mean(np.square(x[i * n:(i + 1) * n])))), 4) for i in range(frames)]
+
+
+def band_envelope(x, rate, step=0.1):
+    """3-band RMS loudness per 100 ms, aligned with envelope()."""
+    n = int(rate * step)
+    frames = len(x) // n + (1 if len(x) % n else 0)
+    return [band_rms(x[i * n:(i + 1) * n], rate) for i in range(frames)]
 
 
 def emit(**obj):
@@ -406,7 +434,7 @@ def speak(text, sid, speed, out_dir=None):
             x, rate = voice.render(tts, s)
             write_wav(Path(out_dir) / f"s{i}.wav", x, rate)
             emit(event="sentence", i=i, text=s, at=round(time.time() - t0, 2), dur=round(len(x) / rate, 2),
-                 env=envelope(x, rate), lead=0.0)
+                 env=envelope(x, rate), bands=band_envelope(x, rate), lead=0.0)
         emit(event="spoken", sentences=len(parts), took=round(time.time() - t0, 2))
         return
     # Played in-process through one callback stream: each sentence's start time is known to within
@@ -444,8 +472,8 @@ def speak(text, sid, speed, out_dir=None):
 
     def emitter():
         while (item := events.get()) is not None:
-            (i, s, dur, env), heard_at = item
-            emit(event="sentence", i=i, text=s, at=round(time.time() - t0, 2), dur=dur, env=env,
+            (i, s, dur, env, bands), heard_at = item
+            emit(event="sentence", i=i, text=s, at=round(time.time() - t0, 2), dur=dur, env=env, bands=bands,
                  lead=round(max(0.0, heard_at - time.time()), 3))
 
     stream, rate = None, 24000
@@ -458,7 +486,8 @@ def speak(text, sid, speed, out_dir=None):
             if stream is None:
                 stream = output_stream(rate, callback)
                 stream.start()
-            pending.append(((np.asarray(x, dtype=np.float32)), (i, s, round(len(x) / rate, 2), envelope(x, rate))))
+            pending.append(((np.asarray(x, dtype=np.float32)),
+                            (i, s, round(len(x) / rate, 2), envelope(x, rate), band_envelope(x, rate))))
         control["last"] = True
         while stream is not None and not finished.wait(0.05) and not control["stopped"]:
             pass
@@ -600,8 +629,8 @@ def serve(sid, speed):
 
     def emitter():
         while (item := events.get()) is not None:
-            (i, s, dur, env), heard_at = item
-            emit(event="sentence", i=i, text=s, at=round(time.time() - t0, 2), dur=dur, env=env,
+            (i, s, dur, env, bands), heard_at = item
+            emit(event="sentence", i=i, text=s, at=round(time.time() - t0, 2), dur=dur, env=env, bands=bands,
                  lead=round(max(0.0, heard_at - time.time()), 3))
 
     threading.Thread(target=emitter, daemon=True).start()
@@ -657,7 +686,8 @@ def serve(sid, speed):
                     emit(event="rebuild", why="text", new=len(new), took=round(time.time() - t1, 2))
                 x, rate = voice.render(tts, s)
                 said += sorted(words)
-                pending.append((np.asarray(x, dtype=np.float32), (i, s, round(len(x) / rate, 2), envelope(x, rate))))
+                pending.append((np.asarray(x, dtype=np.float32),
+                                (i, s, round(len(x) / rate, 2), envelope(x, rate), band_envelope(x, rate))))
                 queued["audio"] += len(x) / rate
                 i += 1
                 # The opening piece plays at once (it ends at a phrase break, so a short wait for
