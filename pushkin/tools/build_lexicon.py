@@ -49,6 +49,9 @@ NAMES = {
     "okay": "ˌ O k ˈ A",
     "ok": "ˌ O k ˈ A",
     "t3": "t ˈ i θ ɹ ˈ i",
+    "izzy": "ˈ ɪ z i",
+    "izzy's": "ˈ ɪ z i z",
+    "isabel": "ˈ ɪ z ə b ˌ ɛ l",
 }
 
 VOICELESS = {"p", "t", "k", "f", "θ"}
