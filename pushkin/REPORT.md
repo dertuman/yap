@@ -95,3 +95,52 @@ Recommended: a small Kotlin app, "Pushkin Phone".
 - If TV-heavy rooms matter: Porcupine (needs a free account) or a trained openWakeWord model.
 - The default output on this Mac is BlackHole 2ch (a virtual device), so cues go to the built-in speakers instead. `PUSHKIN_CUE_DEVICE` overrides.
 - Android app (plan above).
+
+## 7. End of turn and barge-in in conversation mode (2026-12-10)
+
+**TLDR:**
+- A turn now ends on a pause that sounds finished, not on the word "over". On device and free: Silero VAD times the pause, Smart Turn v3.2 (pipecat-ai, BSD-2, 8 MB ONNX, ~25 ms on CPU) judges the last 8 s, whisper's text must not hang on "and", "the", a comma.
+- On 188 of the owner's own recordings (62 min of Yap dictation, each a finished turn ended by the key): the old "over" method never ends a turn without the word; plain silence at 1.5 s cuts 23% of turns mid-thought; the new method cuts 10.2% at the same 1.5 s median delay, 2.7% once speech within 3 s continues the turn.
+- Synthetic end to end (18 cases x clean/room, real engine): "over" 6/34 whole, 5 cut ("Start it." from "Start it over, but..."), 23 never ended; smart 33/34 whole (14 of them rescued by the continue window), 1 cut (a 4 s pause after "I noticed one thing,"), 0 never ended. Median end 1.4 s after the last word.
+- Talking over a reply with something to say ("Wait, what about the iOS build?") now stops the voice and becomes the next turn, no stop word needed. Backchannels ("yeah", "right, right", "mm-hmm") and the voice's own echo do not.
+- Old behaviour: Yap > Pushkin > Send After a Pause off (Conversation Mode), or `runtime/.venv/bin/python runtime/engine/turn.py mode word`, or `PUSHKIN_TURN_END=word`.
+
+### What ends a turn now (`--turn-end smart`, default)
+- Pause (Silero VAD, not loudness) of 1.0 s and Smart Turn P >= 0.98, or 1.5 s and P >= 0.2, and whisper's speculative text does not end open (`TURN_DANGLING`, trailing comma or dash). Any 5 s pause ends it. Rechecked every 0.2 s of the pause. `--turn-fast/-hi/-slow/-lo/-cap`.
+- "Over and out", "roger", the send key: at once, as before. A lone "over" is only stripped when set apart ("..., over."), so "Move the meeting over." keeps it. "Scratch that" still drops.
+- Continue window (`--continue-window 3`): speech within 3 s of an auto-ended turn, before the voice answers, is the same turn; the engine sends the whole text with `continues=<turn>` and Yap re-routes it (the old turn's agent and voice are cancelled). A door send from an auto-ended turn waits those 3 s, and once the owner goes on (`continuing` event) until what they add has ended (`continue-done`), so only the full text reaches the door. Door turns ("tell the door ...") end the same way; before, a short one ended on any 1.5 s pause. After the voice has answered the window closes (no open mic after a reply, owner 01.12).
+
+### Real recordings (`tests/turn_eval.py`)
+188 clips from `~/Library/Application Support/Yap/history` (local only, never committed), 457 mid-turn pauses of 0.5 s or more, 8 s of the clip's own room tone after the last word. Tuned on odd clips, checked on even ones (test column), then all.
+
+| method | cut mid-thought | never ends | median / p90 delay | cut with 3 s continue |
+|---|---|---|---|---|
+| old: "over" (Vosk + whisper tail) | 0% | 100% (needs the word) | - | - |
+| silence 1.0 s | 38.5% | 0% | 1.0 / 1.0 s | 3.7% |
+| silence 1.5 s | 23.0% | 0% | 1.5 / 1.5 s | 3.2% |
+| silence 2.0 s | 11.8% | 0% | 2.0 / 2.0 s | 2.1% |
+| **smart (engine)** | **10.2%** (test half 9.6%) | 0% | 1.5 / 5.0 s | **2.7%** |
+| smart, slow 2.0 s | 6.4% | 0% | 2.0 / 5.0 s | 1.6% |
+
+At equal delay Smart Turn roughly halves the cut-offs of plain silence (1.2 s: 18% vs 34%; 1.5 s: 10% vs 23%; 2.0 s: 6% vs 12%). The clips are dictations (long, thinking pauses), harder than most spoken commands.
+
+### Synthetic end to end (`tests/turn_end_test.py`, real engine in file mode, say voices, clean + room)
+| | whole turn | rescued by continue | cut | never ended | median end |
+|---|---|---|---|---|---|
+| old "over" | 6/34 | - | 5 | 23 | 0.6 s (when it ends) |
+| smart | 19/34 | 14 | 1 | 0 | 1.4 s |
+"Scratch that" dropped 2/2 in both.
+
+### Barge-in (`tests/talkback_test.py` part 4, simulated echo paths, real whisper)
+- Same as the committed engine on stop words: 86/89 both (the same 3 misses: a quiet "Shh", "Quiet" and "Okay, stop" only 6 dB over room echo, where the loudness detector never fires). Voice never cut itself off: 50/50.
+- New: talking over it takes the floor, 11/12 (the miss is the same detector limit: room echo, owner 6 dB over it). Backchannels carry on 12/12. Full suite 129/133.
+
+### Live in Yap (`tests/converse_live_test.py`, installed app, speech into BlackHole, replies to a silent sink)
+- 13 scenarios: 11/13 on the first pass. The two failures were real bugs, now fixed: a short "tell the door ..." turn still ended on a plain 1.5 s pause (no continue window, so the door got half the message), and in streaming mode a floor take left the old voice's "speech" hold unreleased and its stop unreported (wake could stay deaf if the new turn had no reply). After the fixes: the five end-of-turn and floor scenarios 5/5 (mid-thought pause kept, finished pause sent by turn, going on gives one door send, talking over takes the floor, door handoff).
+
+### Researched, not built
+- Apple VPIO (voice processing I/O): would duck all other audio by about 8 dB on this Mac, and VolKnob plays everything (D201). Not used.
+- WebRTC AEC3 (`pywebrtc-audio`, Apache-2.0, free): measured on the four simulated echo paths, 22 to 43 dB of echo removed. It would let barge-in hear the owner at speaker volume (the remaining misses above). Needs the voice process to hand the engine its exact samples and one supervised live check at normal volume (self-cut-offs are the risk), so it is the next step, not shipped.
+- Streaming STT with semantic end of turn (Kyutai stt-1b MLX), Parakeet, Moonshine v2: larger swap of the recogniser; Smart Turn gets most of the gain on the current stack.
+- Local full-duplex models (Moshi and similar): not good enough as the front end; the cascade (VAD + turn model + STT + agent + TTS with barge-in) is the right design.
+- LiveKit's turn detector: licence forbids use outside LiveKit.

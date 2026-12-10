@@ -16,6 +16,17 @@ nothing but the end word, a discard phrase or mute ends a message, except 2 minu
 what was said is sent. Auto-send on (`--auto-send`, `autosend on` on stdin): 8 s of quiet sends
 (`--silence`), nothing said for 6 s cancels. Hard cap on one message: 10 minutes (`--max-len`).
 
+Conversation mode (Yap's default) ends a turn on a pause that sounds finished (`--turn-end smart`,
+engine/turn.py): Silero VAD times the pause, Smart Turn v3 (on device, 8 MB) hears from the last 8 s
+whether the thought is done, and whisper's text must not hang on "and", "the" or a comma. Sure after
+1 s, likely after 1.5 s, any 5 s pause ends it. Keep talking within 3 s and it is one turn (the host
+re-routes the whole text; a door send waits those 3 s, and until what they add ends). A lone "over" no longer ends anything; "over
+and out", "roger", the send key and "scratch that" still do. Talking over the reply with something to
+say (not "yeah", not a stop word) stops the voice and is the next turn. Old behaviour (only "over",
+"roger" or the key ends a turn): Yap > Pushkin > Send After a Pause off, or
+`runtime/.venv/bin/python runtime/engine/turn.py mode word`, or `PUSHKIN_TURN_END=word`.
+Measured in REPORT.md "End of turn"; `tests/turn_eval.py` (real recordings), `tests/turn_end_test.py`.
+
     ./install.sh              set up the engine runtime; Yap hosts it (retires the standalone app, restarts Yap)
     ./install.sh --standalone old setup: ~/Applications/Pushkin Voice.app, run at login
     ./install.sh --uninstall

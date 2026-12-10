@@ -58,6 +58,7 @@ from pathlib import Path
 import numpy as np
 
 import talkback
+import turn as turnmod
 
 ROOT = Path(__file__).resolve().parent.parent
 RATE = 16000
@@ -105,6 +106,9 @@ OVER_WORD = r"(?:over|ova|ovah|ovar|olva|olver|olvah|oava|ovuh)"
 END_SUFFIX_RE = re.compile(
     r"[\s,;:-]*\b(?:(?:end|and) of (?:the )?instructions?|end instruction|" + OVER_WORD +
     r"(?:[\s,.!-]+and out)?|roger(?: that)?)[\s.!?,]*$", re.I)
+SMART_SUFFIX_RE = re.compile(
+    r"(?:[,;:.!?-]\s*\b(?:" + OVER_WORD + r"|roger(?: that)?)|[\s,;:.-]*\b" + OVER_WORD +
+    r"[\s,.!-]+and out|[\s,;:.-]*\broger(?: that)?)[\s.!?,]*$", re.I)
 
 
 # Discard: said as the last words ("..., scratch that"), the message is thrown away instead
@@ -247,14 +251,16 @@ def door_thread():
         return None
 
 
-def clean_transcript(text):
+def clean_transcript(text, smart=False):
+    """smart: the turn ended on a pause, so a last "over" is an end word only when set apart
+    ("..., over.", "Over and out."): "Move the meeting over." keeps it."""
     text = " ".join(text.replace("\n", " ").split())
     # whisper marks non-speech as [BLANK_AUDIO], (music) and the like
     text = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", text).strip()
     for _ in range(2):
         text = WAKE_PREFIX_RE.sub("", text).strip()
     # once: "hand it over, over" must keep the first "over"
-    text = END_SUFFIX_RE.sub("", text, count=1).strip()
+    text = (SMART_SUFFIX_RE if smart else END_SUFFIX_RE).sub("", text, count=1).strip()
     text = text.strip(" ,;:-")
     if text and text[-1] not in ".?!":
         text += "."
@@ -275,11 +281,59 @@ DOOR_PREFIX_RE = re.compile(r"^(?:\S+ ){0,3}(?:(?:tell|ask|message|send (?:it |t
                             r"daughter|dora|doors)|put (?:it|this) on a card|new card)\b")
 DANGLING = {"and", "or", "but", "the", "a", "an", "to", "of", "with", "then", "so", "if", "my", "for", "in", "on",
             "at", "from", "into", "that", "is", "are", "because", "about", "um", "uh"}
+# What a finished sentence almost never ends on (whisper's comma after a filler is caught separately).
+# Narrower than DANGLING: "turn it on", "what is that", "I think so" are finished.
+TURN_DANGLING = {"and", "or", "but", "the", "a", "an", "to", "of", "because", "um", "uh", "my", "your", "our",
+                 "their", "if", "from", "into", "than", "whether", "which", "i", "we", "just", "also", "basically",
+                 "these", "those", "via", "plus"}
 
 
 def ends_with_end_phrase(words):
     tail = " ".join(words[-4:])
     return any(tail == p or tail.endswith(" " + p) for p in END_PHRASES)
+
+
+# How a conversation turn ends (owner, 10.12: "over" is hard for whisper and common in speech).
+#   smart: a pause ends it when Smart Turn (on device, engine/turn.py) hears a finished thought and
+#          whisper's text does not hang on "and", "the", a comma...; unsure, it waits longer. "Over and
+#          out" or "roger" still send at once, the key still sends, "scratch that" still drops. Speech
+#          within --continue-window s after an auto-ended turn continues it (the host re-routes the
+#          whole text), and talking over the reply takes the floor.
+#   word:  the old way: only "over" (or "roger", "over and out"), the key, or "scratch that".
+# Chosen by --turn-end, else PUSHKIN_TURN_END, else "turn_end" in the runtime config.json, else smart;
+# re-read on every turn, so `python engine/turn.py mode word` switches back without a restart.
+TURN_END_MODES = ("smart", "word")
+# Tuned on the owner's own recordings (tests/turn_eval.py, 10.12): see REPORT.md "End of turn".
+TURN_POLICY = {"fast": 1.0, "hi": 0.98, "slow": 1.5, "lo": 0.2, "cap": 5.0, "continue": 3.0}
+SMART_END_PHRASES = ["over and out", "roger that", "roger"]
+RARE_END_RE = re.compile(r"[\s,;:-]*\b(?:" + OVER_WORD + r"[\s,.!-]+and out|roger(?: that)?)[\s.!?,]*$", re.I)
+# Talking over the voice: these take the floor even alone ("Wait"); alone, nothing is sent.
+FLOOR_WORDS = r"(?:wait|hold on|hang on|no|nope|actually|sorry|stop|pushkin)"
+FLOOR_ONLY_RE = re.compile(r"(?:" + FLOOR_WORDS + r"\s*)+")
+
+
+def runtime_config():
+    try:
+        return json.loads((ROOT / "config.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def ends_with_phrase(words, phrases):
+    tail = " ".join(words[-4:])
+    return any(tail == p or tail.endswith(" " + p) for p in phrases)
+
+
+def text_open(text):
+    """Whisper's text so far reads unfinished: a trailing comma, dash or ellipsis, or a last word that
+    needs more ("and", "the", "to", "because"...)."""
+    t = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", text or "").strip()
+    if not t:
+        return False
+    if re.search(r"(,|-|\.\.\.|\u2026)\s*$", t):
+        return True
+    words = re.findall(r"[a-z']+", t.lower().replace("\u2019", "'"))
+    return bool(words) and words[-1] in TURN_DANGLING
 
 
 class Output:
@@ -665,6 +719,8 @@ class Engine:
         self.drop_now = False         # the host's "drop" (Escape, panel X) throws it away
         self.drop_by = ""             # which of them: logged, so a lost turn can be traced
         self.fu = None                # free recognizer listening during a follow-up window
+        self.turn_models = None       # (SmartTurn, Vad factory) once a smart turn needs them, False if unavailable
+        self.cont = None              # an auto-ended turn that speech can still continue: turn, raw, until
         # Holds: who -> start time while held; spans: (start, end) of past holds, end + tail
         # still suppresses. Live times are capture wall clock, file mode is file seconds.
         self.hold_lock = threading.Lock()
@@ -746,6 +802,9 @@ class Engine:
             elif c.startswith("autosend "):
                 self.auto_send = c.split()[1] == "on"
                 emit(event="notice", log=f"auto-send {'on' if self.auto_send else 'off'}")
+            elif c.startswith("turnend ") and c.split()[1] in TURN_END_MODES:
+                self.args.turn_end = c.split()[1]
+                emit(event="notice", log=f"end of turn {self.turn_end_mode()}")
             elif c.startswith("cues "):
                 self.cues.set_level(c.split()[1])
             elif c.startswith("talkback ") and c.split()[1] in talkback.MODES:
@@ -811,17 +870,19 @@ class Engine:
                 # The host's short sent sound ("cue") gets the same short tail.
                 tail = min(self.args.hold_tail, self.args.speech_tail) if who in ("speech", "cue") \
                     else self.args.hold_tail
-                self.spans.append((start, time.time() if at is None else at, tail))
+                self.spans.append((start, time.time() if at is None else at, tail, who))
                 self.spans = self.spans[-20:] if not self.args.file else self.spans
         emit(event="release", who=who)
 
-    def held_at(self, t, dur=CHUNK / RATE):
-        """True when audio captured over [t - dur, t] overlaps a hold or its tail."""
+    def held_at(self, t, dur=CHUNK / RATE, skip=()):
+        """True when audio captured over [t - dur, t] overlaps a hold or its tail. `skip`: holds that
+        do not count (Pushkin's own voice, for the owner talking over it)."""
         with self.hold_lock:
-            if any(start <= t for start in self.holds.values()):
+            if any(start <= t for who, start in self.holds.items() if who not in skip):
                 return True
             return any(start <= t and t - dur <= end + (span[2] if len(span) > 2 else self.args.hold_tail)
-                       for span in self.spans for start, end in [span[:2]])
+                       for span in self.spans for start, end in [span[:2]]
+                       if not (len(span) > 3 and span[3] in skip))
 
     def chunks(self):
         if self.args.file:
@@ -829,7 +890,8 @@ class Engine:
                 assert w.getframerate() == RATE and w.getnchannels() == 1
                 a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
             # room for the silence end (and the long-silence close when auto-send is off)
-            pad = 10 if self.auto_send else self.args.long_silence + 5
+            pad = self.args.file_pad if self.args.file_pad is not None else \
+                10 if self.auto_send else self.args.long_silence + 5
             a = np.concatenate([a, np.zeros(int(RATE * pad), dtype=np.int16)])
             for i in range(0, len(a), CHUNK):
                 if self.args.realtime:
@@ -919,7 +981,22 @@ class Engine:
                 continue
             if self.talker.proc:
                 self.talker.listen(t, chunk)  # the owner talking over it; wake stays held
-            if self.held_at(t):
+            floor = self.talker.take_floor()
+            if floor is not None:
+                # The owner talked over the voice with something to say: that is the next turn, from
+                # the moment they started. Right after a turn a pause ended (the voice answering what
+                # was half a thought) it continues that turn instead.
+                cont = self.cont if self.cont and t <= self.cont["until"] + 3.0 else None
+                self.cont, self.fu = None, None
+                self.wake_info = {"how": "floor", "conf": None}
+                self.capture_continuing(source, cont, preroll=floor, floor=True)
+                self.reset_wake()
+                self.ring.clear()
+                if not self.was_held:
+                    self.set_state("listening")
+                continue
+            # Right after an auto-ended turn the host's sent sound must not hide the owner going on.
+            if self.held_at(t, skip=("cue",) if self.cont else ()):
                 # Dictation (or a call) owns this audio: nothing of it may reach the detector.
                 if not self.was_held:
                     self.was_held = True
@@ -937,9 +1014,20 @@ class Engine:
             woke = self.detect_wake(chunk)
             if not woke and self.followup_heard(t, chunk):
                 woke = "followup"
-            if woke:
+            if not woke and self.cont_heard(t, chunk):
+                woke = "cont"
+            if woke == "cont":
+                cont, self.cont = self.cont, None
+                self.capture_continuing(source, cont, preroll=list(self.ring))
+                self.reset_wake()
+                self.ring.clear()  # it still holds this turn's start: never the next one's preroll
+                if not self.was_held:
+                    self.set_state("listening")
+            elif woke:
+                self.cont = None
                 self.capture_instruction(source, followup=woke == "followup")
                 self.reset_wake()
+                self.ring.clear()
                 if not self.was_held:
                     self.set_state("follow-up" if self.followup_until > time.time() else "listening")
             if time.time() - last_housekeeping > 60:
@@ -970,6 +1058,53 @@ class Engine:
         emit(event="followup", open=True, seconds=seconds)
         if self.state == "listening":
             self.set_state("follow-up")
+
+    def capture_continuing(self, source, cont, **kw):
+        """Capture a turn that may continue `cont`. The host holds what it would send for the earlier turn
+        (a door message) from "continuing" until "continue-done": the going on can outlast the window."""
+        if not cont:
+            return self.capture_instruction(source, **kw)
+        self.cap_end, self.cap_continued = None, None
+        emit(event="continuing", turn=cont["turn"])
+        try:
+            self.capture_instruction(source, cont=cont, **kw)
+        finally:
+            emit(event="continue-done", turn=cont["turn"], merged=self.cap_continued == cont["turn"],
+                 dropped=self.cap_end in ("dropped", "max length"))
+
+    def cont_heard(self, t, chunk):
+        """Speech within --continue-window s of an auto-ended turn: the owner was not done."""
+        if not self.cont or self.mode != "converse" or self.followup_until:
+            return False
+        if t > self.cont["until"]:
+            self.cont, self.fu = None, None
+            return False
+        if self.talker.proc:
+            return False  # the voice is talking: only the barge-in check can tell the owner from it
+        if getattr(self.talker, "t_speak", 0) > self.cont["made"]:
+            self.cont, self.fu = None, None  # it has answered: no open mic after a reply (owner, 01.12)
+            return False
+        return self.speech_started(t, chunk)
+
+    def speech_started(self, t, chunk):
+        """A word heard over two chunks, with real loudness among them: not a cough, not the fan."""
+        if self.fu is None:
+            self.fu = self.K(self.model, RATE)
+            self.fu_hits = 0
+        rms = float(np.sqrt(np.mean((chunk.astype(np.float32) / 32768) ** 2)) + 1e-9)
+        if self.fu.AcceptWaveform(chunk.tobytes()):
+            words = json.loads(self.fu.Result()).get("text", "").split()
+        else:
+            words = json.loads(self.fu.PartialResult()).get("partial", "").split()
+        if rms > 0.004:
+            self.fu_loud_at = t
+        recent = t - getattr(self, "fu_loud_at", -9) <= 0.6  # Vosk names a word a few chunks late
+        self.fu_hits = self.fu_hits + 1 if words and words != ["the"] and recent else 0
+        if self.fu_hits >= 2:
+            self.fu = None
+            self.wake_info = {"how": "continue", "conf": None}
+            return True
+        return False
 
     def followup_heard(self, t, chunk):
         """Speech inside the follow-up window starts a turn as the wake word would."""
@@ -1192,7 +1327,7 @@ class Engine:
                 self.wake_partial_seen = 0
         return False
 
-    def tail_says_end(self, audio, silent_for):
+    def tail_says_end(self, audio, silent_for, rare_only=False):
         """Whisper on the last speech plus a little quiet: 'phrase', 'discard phrase' or None."""
         n = min(len(audio), int((self.args.tail_window + silent_for) * RATE / CHUNK))
         quiet = max(0, int((silent_for - 0.8) * RATE / CHUNK))
@@ -1207,11 +1342,32 @@ class Engine:
         text = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", text).strip()
         if discard_phrase(text):
             return "discard phrase"
-        if END_SUFFIX_RE.search(text):
+        if (RARE_END_RE if rare_only else END_SUFFIX_RE).search(text):
             return "phrase"
         return None
 
-    def capture_instruction(self, source, followup=False):
+    def turn_end_mode(self):
+        """smart or word, read fresh each turn (see TURN_END_MODES). smart needs onnxruntime and the models
+        in .models/smart-turn-v3; without them it is word, logged once."""
+        m = self.args.turn_end or runtime_config().get("turn_end") or "smart"
+        if m == "smart" and self.turn_models is None:
+            self.turn_models = turnmod.load() or False
+            if not self.turn_models:
+                log("smart end of turn unavailable (no onnxruntime or models): end word and key only")
+        return "smart" if m == "smart" and self.turn_models else "word"
+
+    @staticmethod
+    def turn_text(spec, mark):
+        """Whisper's text of the whole turn for the pause check: the speculative run, when it covers all
+        the speech so far (waits up to 1.5 s for it to finish), else None (no text check)."""
+        if spec and spec["mark"] == mark and spec["done"].wait(1.5):
+            return spec.get("text")
+        return None
+
+    def capture_instruction(self, source, followup=False, preroll=None, floor=False, cont=None):
+        """Record one instruction. followup: a confirm answer (no wake word, short answers end on a
+        pause). preroll: the audio that started it when that was not the wake word: the owner talking
+        over the voice (floor) or going on after an auto-ended turn (cont, merged into that turn)."""
         t_wake = time.time()
         wake_pos = self.pos / RATE
         converse = self.mode == "converse"
@@ -1220,17 +1376,26 @@ class Engine:
             self.turn += 1
             turn = str(self.turn)
             self.talker.stream_open(turn)  # the voice loads while the owner talks
-        if not followup:
+        if not followup and preroll is None:
             self.cues.play("go")
         self.whisper.warm()
         self.set_state("awake", at=round(wake_pos, 2), turn=turn, **self.wake_info)
         last_voice_wall = time.time()
         # Keep the preroll: "Pushkin, add milk" said in one breath must not lose "add milk".
-        audio = list(self.ring)
+        audio = list(self.ring) if preroll is None else list(preroll)
         rec = self.K(self.model, RATE)
         rec.SetWords(False)
         words, last_word_change, heard_speech = [], wake_pos, False
-        if followup:
+        # Smart end of turn: Silero VAD times the pause, Smart Turn judges it (turn.py).
+        smart = converse and self.turn_end_mode() == "smart"
+        vad = self.turn_models[1]() if smart else None
+        vad_last, st_next, st_prob = wake_pos, 0.0, None
+        if vad is not None:
+            for c in audio:
+                vad.speech(c)
+        quick_start = followup or preroll is not None
+        skip_holds = ("speech", "cue") if preroll is not None else ()
+        if followup or preroll is not None:
             # The follow-up began inside the preroll ("No."): the recognizer hears it too.
             for c in audio:
                 if rec.AcceptWaveform(c.tobytes()):
@@ -1245,10 +1410,12 @@ class Engine:
         spec = None  # converse: whisper started early on a short pause, used if nothing follows
         self.send_now = self.drop_now = False
         self.drop_by, drop_by = "", ""
+        last_t = None
         for t, chunk in source:
             if not self.running or self.muted:
                 return
-            if self.held_at(t):
+            last_t = t
+            if self.held_at(t, skip=skip_holds):
                 # The owner started dictating: that is not an instruction. Drop it quietly
                 # (Yap plays its own start sound).
                 self.pos += len(chunk)
@@ -1268,6 +1435,10 @@ class Engine:
             if db > max(noise + 12, -50) and now >= echo_until:
                 last_loud = now
                 last_voice_wall = t if not self.args.file else time.time()
+            if vad is not None:
+                vp = vad.speech(chunk)
+                if vp is not None and vp >= 0.5 and now >= echo_until:
+                    vad_last = now
             if rec.AcceptWaveform(chunk.tobytes()):
                 text = json.loads(rec.Result()).get("text", "")
                 cur = words + text.split()
@@ -1298,7 +1469,9 @@ class Engine:
                         "turn": turn}
                 threading.Thread(target=self.speculate, args=(spec, np.concatenate(audio)), daemon=True).start()
             door_turn = converse and DOOR_PREFIX_RE.match(" ".join(body)) is not None
-            if converse and not door_turn:
+            # A door turn ("tell the door ...") ended on a plain 1.5 s pause before the smart end; now it
+            # ends like any turn, so going on after an early end still continues it.
+            if converse and (smart or not door_turn):
                 # Keys only (owner, 01.12): silence never ends a turn and no spoken word sends or drops
                 # it, since any word can turn up in normal speech. Yap's hotkey (or the panel's Send)
                 # sends; Escape (or the panel's X) drops. A turn past the cap is dropped, never sent.
@@ -1316,7 +1489,9 @@ class Engine:
                     end_reason, drop_by = "dropped", "scratch that"
                     break
                 # And "over" (or "over and out", "roger") as the last words sends it (owner, 01.12 23:20).
-                if body and ends_with_end_phrase(seen) and silent_for >= 0.6:
+                # Smart: only the rare ones; a lone "over" turns up mid-sentence ("hand it over").
+                if body and silent_for >= 0.6 and (ends_with_phrase(seen, SMART_END_PHRASES) if smart
+                                                   else ends_with_end_phrase(seen)):
                     end_reason = "phrase"
                     break
                 if silent_for < 1.0:
@@ -1324,7 +1499,7 @@ class Engine:
                 # The small live model misses some of them; whisper reads the last seconds once.
                 if body and not tail_checked and silent_for >= self.args.tail_check:
                     tail_checked = True
-                    why = self.tail_says_end(audio, silent_for)
+                    why = self.tail_says_end(audio, silent_for, rare_only=smart)
                     if why == "phrase":
                         end_reason = "phrase"
                         break
@@ -1335,7 +1510,22 @@ class Engine:
                     # Only the confirm gate opens a follow-up: its short yes or no ends on a pause.
                     end_reason = "endpoint"
                     break
-                if not heard_speech and now - wake_pos >= (2.5 if followup else 15.0):
+                if smart and body and heard_speech:
+                    # A pause ends the turn when it sounds finished: sure after --turn-fast s, likely after
+                    # --turn-slow s, and whisper's text does not hang ("and", "the", a comma). Any pause of
+                    # --turn-cap s ends it. Smart Turn reruns every 0.2 s of the pause (~25 ms each).
+                    vsil = now - vad_last
+                    if vsil >= self.args.turn_fast and now >= st_next:
+                        st_next = now + 0.2
+                        st_prob = self.turn_models[0].prob(np.concatenate(audio[-int(8 * RATE / CHUNK):]))
+                        if st_prob >= self.args.turn_hi or (vsil >= self.args.turn_slow and st_prob >= self.args.turn_lo):
+                            if not text_open(self.turn_text(spec, voice_mark)):
+                                end_reason = "turn"
+                                break
+                    if self.args.turn_cap and vsil >= self.args.turn_cap:
+                        end_reason = "turn"
+                        break
+                if not heard_speech and now - wake_pos >= (2.5 if quick_start else 15.0):
                     end_reason = "nothing said"  # a false wake: dropped, never sent
                     break
                 if now - wake_pos >= self.args.converse_cap:
@@ -1392,6 +1582,7 @@ class Engine:
         if end_reason is None:
             end_reason = "eof"
         t_end = time.time()
+        self.cap_end = end_reason
         self.set_state("transcribing", reason=end_reason)
         if converse and end_reason in ("dropped", "max length"):
             # Nothing is sent, but the words are kept (transcribed in the background, the audio
@@ -1415,13 +1606,13 @@ class Engine:
             return
         # Drop the trailing quiet (up to 8 s of it now): whisper invents "Thank you." in silence.
         keep = len(audio) - max(0, int((now - max(last_loud, last_word_change) - 0.8) * RATE / CHUNK)) \
-            if end_reason in ("silence", "long silence", "endpoint", "key") else len(audio)
+            if end_reason in ("silence", "long silence", "endpoint", "key", "turn") else len(audio)
         pcm = np.concatenate(audio[:max(keep, 1)])
         audio.clear()
         if spec:
             spec["stale"] = True  # a run still going shows nothing once the turn has ended
         try:
-            if spec and spec["mark"] == (last_loud, last_word_change) and end_reason in ("endpoint", "key") \
+            if spec and spec["mark"] == (last_loud, last_word_change) and end_reason in ("endpoint", "key", "turn") \
                     and spec["done"].wait(10) and spec.get("text") is not None:
                 raw = spec["text"]
                 emit(event="speculative", turn=turn, saved_ms=int((t_end - spec["at"]) * 1000))
@@ -1448,11 +1639,35 @@ class Engine:
             emit(event="cancelled", reason="cancel phrase or empty", raw=raw, turn=turn)
             return
         if converse:
+            if floor and not cont and FLOOR_ONLY_RE.fullmatch(_norm(text)):
+                # "Wait." over the voice and nothing after it: the voice stopped, nothing to answer.
+                self.talker.stream_cancel(turn)
+                emit(event="cancelled", reason="floor word only", raw=raw)
+                return
+            continues = None
+            if smart:
+                text = clean_transcript(raw, smart=True)
+            if cont and cont.get("raw"):
+                # Going on after an auto-ended turn: one turn, the host replaces the earlier one. The
+                # wake word whisper sometimes "hears" at the start of the rest is not kept.
+                rest = WAKE_PREFIX_RE.sub("", re.sub(r"\[[^\]]*\]|\([^)]*\)", "", raw).strip())
+                continues, raw = cont["turn"], cont["raw"].rstrip() + " " + rest
+                text = clean_transcript(raw, smart=smart)
+            # Ended by a pause, it may not be over: speech in the next few seconds continues it.
+            self.cont = {"turn": turn, "raw": raw, "until": (last_t or 0) + self.args.continue_window,
+                         "made": time.time()} \
+                if end_reason == "turn" and self.args.continue_window > 0 else None
+            self.fu = None
+            self.cap_continued = continues
             # The host routes it: fast path, the agent, or the door ("door <text>" back on stdin).
             self.talker.stream_hint(turn, text)
             emit(event="utterance", turn=turn, text=text, raw=raw, reason=end_reason, followup=followup,
+                 continues=continues, floor=floor or None,
+                 continue_s=self.args.continue_window if self.cont else None,
+                 pause_s=round(now - max(last_loud, last_word_change), 2),  # audio time from the last voice to the end
                  last_voice=round(last_voice_wall, 3), endpoint_at=round(t_end, 3), text_at=round(t_text, 3),
-                 endpoint_ms=int((t_end - last_voice_wall) * 1000), whisper_ms=int((t_text - t_end) * 1000))
+                 endpoint_ms=int((t_end - last_voice_wall) * 1000), whisper_ms=int((t_text - t_end) * 1000),
+                 turn_prob=round(st_prob, 3) if st_prob is not None else None)
             return
         if not self.args.dry_run and ledger_has("phone", text):
             self.cues.play("sent")
@@ -1543,6 +1758,8 @@ class Talker:
 
     def stream_open(self, turn):
         """Start this turn's voice at the wake word: Kokoro loads while the owner is talking."""
+        if self.e.args.no_voice:
+            return
         self.stream_cancel(self.sturn) if self.sturn else None
         cmd = [sys.executable, str(Path(__file__).with_name("talkback.py")), "serve", "--sid", str(self.e.voice)]
         try:
@@ -1575,6 +1792,7 @@ class Talker:
             self.reset_listener("")
             self.e.hold("speech")
             self.shold = True
+            self.held_by = p  # the process holding "speech": its end releases it, even once replaced
             self.proc = p
             self.t_speak = time.time()
             emit(event="speaking", why="conversation", turn=turn, text=text, voice=self.e.voice)
@@ -1631,9 +1849,13 @@ class Talker:
                     self.sproc, self.sturn = None, None
             if self.proc is p:
                 self.proc = None
-            spoke = mine and self.shold
+            # A floor take opens the next turn's voice before this one has exited: this one still
+            # releases the hold it took and says why it stopped, or wake would stay held.
+            spoke = getattr(self, "held_by", None) is p
             if spoke:
-                self.shold = False
+                self.held_by = None
+                if mine:
+                    self.shold = False
                 self.e.release("speech")
                 took = round(time.time() - getattr(self, "t_speak", time.time()), 1)
                 if self.stopped_by:
@@ -1709,7 +1931,7 @@ class Talker:
     def stop(self, why, cue=True):
         if not self.proc:
             return
-        self.stopped_by = why
+        self.stopped_by = self.stopped_by or why  # the first reason ("... (floor)"), not a later cancel
         p = self.proc
         self.control("stop")  # silence at once
         threading.Timer(0.5, lambda: p.poll() is None and p.terminate()).start()
@@ -1743,6 +1965,7 @@ class Talker:
             self.barge_lock = threading.Lock()
         with self.barge_lock:
             self.stopped_by, self.text = None, say
+            self.taken = None                 # the owner's audio once they took the floor, until the engine takes it
             self.spoken_words = set(re.findall(r"[a-z]+", say.lower()))
             self.sched = []                   # (wall time playback starts, env, bands_or_None)
             self.ratios = deque(maxlen=80)    # mic / active voice loudness: broadband echo gain
@@ -1894,6 +2117,9 @@ class Talker:
         pcm_to_check = None
         with self.barge_lock:
             self.now = t
+            if self.taken is not None:
+                self.taken.append(chunk)  # the owner's turn goes on while the engine picks it up
+                return
             if self.check is not None:
                 pcm_to_check = self.collect(t, chunk, m)
             else:
@@ -1959,6 +2185,7 @@ class Talker:
     def collect(self, t, chunk, m):
         c = self.check
         if c.get("done"):
+            c.setdefault("after", []).append(chunk)  # kept while whisper decides: may be the owner's turn
             return None
         c["chunks"].append(chunk)
         c["quiet"] = c["quiet"] + 1 if m < c["quiet_level"] else 0
@@ -1988,8 +2215,46 @@ class Talker:
             self.stop(f"heard \"{heard}\"")
             with self.barge_lock:
                 self.check = None
+        elif self.takes_floor(heard):
+            # Not a stop word, not "yeah" or "mm-hmm", not its own echo: the owner has something to
+            # say. The voice stops (no cue) and what they say, from its first word, is the next turn.
+            with self.barge_lock:
+                c, self.check = self.check, None
+                self.taken = (c["chunks"] + c.get("after", [])) if c else []
+            emit(event="barge-in-floor", heard=heard)
+            self.stop(f"heard \"{heard}\" (floor)", cue=False)
         else:
             self.resume(heard)
+
+    # Talking over the voice without taking the floor: it carries on.
+    BACKCHANNEL_RE = re.compile(
+        r"\b(?:yeah|yes|yep|yup|ok|okay|right|m+|mhm|mm-hmm|m-hm|hmm+|uh[- ]?huh|sure|cool|nice|great|good|"
+        r"got it|i see|i know|makes sense|of course|fair enough|interesting|alright|all right|thanks|thank you|"
+        r"wow|oh|ah|ha+|true|exactly|indeed|perfect|awesome|go on|uh|um|so)\b", re.I)
+    FLOOR_RE = re.compile(r"\b" + FLOOR_WORDS + r"\b", re.I)
+
+    def takes_floor(self, heard):
+        """Conversation mode with the smart end of turn only (word mode keeps the old pause-and-resume).
+        True for a floor word the voice did not just say itself ("wait", "no", "actually"), or two or
+        more words that are neither backchannel nor the voice's own."""
+        e = self.e
+        if getattr(e, "mode", None) != "converse" or not hasattr(e, "turn_end_mode") or e.turn_end_mode() != "smart":
+            return False
+        t = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", heard.lower().replace("\u2019", "'"))
+        if any(w not in self.spoken_words for w in self.FLOOR_RE.findall(t) if " " not in w) or \
+                any(w in t and w not in self.text.lower() for w in self.FLOOR_RE.findall(t) if " " in w):
+            return True
+        rest = self.BACKCHANNEL_RE.sub(" ", t)
+        novel = [w for w in re.findall(r"[a-z']+", rest) if w not in self.spoken_words]
+        return len(novel) >= 2
+
+    def take_floor(self):
+        """The owner's audio since they took the floor (and the voice is stopping), once, else None."""
+        if self.taken is None:
+            return None
+        with self.barge_lock:
+            f, self.taken = self.taken, None
+        return f
 
     def resume(self, heard, quick=False):
         with self.barge_lock:
@@ -2024,6 +2289,8 @@ def main():
     ap.add_argument("--tts-sink", type=Path, default=os.environ.get("PUSHKIN_TTS_SINK") or None,
                     help="test: write every reply and cue to files in this folder, never to a speaker")
     ap.add_argument("--realtime", action="store_true", help="feed --file at real speed")
+    ap.add_argument("--file-pad", type=float, help="seconds of silence after --file (default: enough for the "
+                    "long-silence close)")
     ap.add_argument("--dry-run", help="append deliveries to this JSONL file instead of the door thread")
     ap.add_argument("--no-cues", action="store_true")
     ap.add_argument("--cue-device", default=os.environ.get("PUSHKIN_CUE_DEVICE") or None,
@@ -2057,6 +2324,20 @@ def main():
     ap.add_argument("--converse-cap", type=float, default=180.0,
                     help="conversation: a turn this long is discarded, never sent")
     ap.add_argument("--max-len", type=float, default=600.0, help="hard cap on one message, seconds")
+    ap.add_argument("--turn-end", choices=TURN_END_MODES, default=os.environ.get("PUSHKIN_TURN_END") or None,
+                    help="conversation: smart (a finished thought plus a pause ends a turn) or word (only 'over' "
+                         "or the key, the old way). Default: config.json turn_end, else smart")
+    ap.add_argument("--turn-fast", type=float, default=TURN_POLICY["fast"],
+                    help="smart: seconds of pause after which a sure Smart Turn (>= --turn-hi) ends the turn")
+    ap.add_argument("--turn-hi", type=float, default=TURN_POLICY["hi"])
+    ap.add_argument("--turn-slow", type=float, default=TURN_POLICY["slow"],
+                    help="smart: seconds of pause after which a likely one (>= --turn-lo) does")
+    ap.add_argument("--turn-lo", type=float, default=TURN_POLICY["lo"])
+    ap.add_argument("--turn-cap", type=float, default=TURN_POLICY["cap"],
+                    help="smart: any pause this long ends the turn (0: never, only the key)")
+    ap.add_argument("--continue-window", type=float, default=TURN_POLICY["continue"],
+                    help="smart: speech this soon after an auto-ended turn continues it")
+    ap.add_argument("--no-voice", action="store_true", help="test: never start the conversation voice")
     ap.add_argument("--vosk-model", type=Path, default=VOSK_MODEL)
     ap.add_argument("--verify-model", type=Path, default=VERIFY_MODEL)
     ap.add_argument("--no-verify", dest="verify", action="store_false")

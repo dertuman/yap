@@ -21,7 +21,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "engine"))
 sys.path.insert(0, str(ROOT / "tests"))
-os.environ.update(PUSHKIN_WHISPER_PORT="8767", PUSHKIN_WHISPER_EXTERNAL="1")
+os.environ.setdefault("PUSHKIN_WHISPER_PORT", "8767")
+os.environ.setdefault("PUSHKIN_WHISPER_EXTERNAL", "1")
 import talkback  # noqa: E402
 from endpoint_test import build  # noqa: E402
 
@@ -249,11 +250,14 @@ class SimTalker:
         self.P = pushkin
         self.whisper = whisper
 
-    def run(self, sentences, text, path, owner=None, owner_at=2.0):
+    def run(self, sentences, text, path, owner=None, owner_at=2.0, end="smart"):
+        """end: the engine's end of turn in conversation mode. smart: talking over the voice with
+        something to say takes the floor; word: the old pause, whisper, stop or resume."""
         P = self.P
         t = P.Talker.__new__(P.Talker)
         t.e = type("E", (), {"whisper": self.whisper, "args": type("A", (), {"file": False})(),
-                             "cues": type("C", (), {"play": lambda *_: None})()})()
+                             "cues": type("C", (), {"play": lambda *_: None})(),
+                             "mode": "converse", "turn_end_mode": lambda self: end})()
         t.lock = __import__("threading").Lock()
         t.queue = []
         t.reset_listener(talkback.normalize(text))
@@ -278,9 +282,13 @@ class SimTalker:
         rng = np.random.default_rng(3)
         pos, k, i = 0, 0, 0
         stop_at = None
-        while pos < len(ref) and not state["killed"] and i < 2000:
+        def going():
+            if state["killed"]:  # took the floor: the owner's words go on being collected for a while
+                return t.taken is not None and len(t.taken) < 30
+            return pos < len(ref)
+        while going() and i < 2000:
             now = (i + 1) * 0.1
-            if state["paused"]:
+            if state["paused"] or state["killed"]:
                 e = np.zeros(1600)
             else:
                 while k < len(starts) and pos >= starts[k]:
@@ -300,7 +308,12 @@ class SimTalker:
             if state["killed"] and stop_at is None:
                 stop_at = now
             i += 1
-        return {"stopped": state["killed"], "at": stop_at, "by": t.stopped_by, "barge_ins": t.barge_ins}
+        floor = t.take_floor()
+        heard = None
+        if floor:
+            heard = self.whisper.transcribe(np.concatenate(floor), languages=("en",))
+        return {"stopped": state["killed"], "at": stop_at, "by": t.stopped_by, "barge_ins": t.barge_ins,
+                "floor": heard}
 
 
 def part4():
@@ -346,12 +359,31 @@ def part4():
                                          f"{'voice' if path == 'headphones' else 'echo'}",
                                      f"stopped {round(out['at'] - end, 1) if out['at'] else '-'}s after the word, by "
                                      f"{out['by']}, barge-ins {out['barge_ins']}", info=info))
-            for voice, words in [("Daniel", "Yes, I know."), ("Samantha", "Hmm, okay, interesting.")]:
+            for voice, words in [("Daniel", "Yes, I know."), ("Samantha", "Hmm, okay, interesting."),
+                                 ("Karen", "Right, right."), ("Moira", "Mm-hmm, sure.")]:
                 w = say_16k(voice, words, tmp)
                 w = w / active_rms(w) * active_rms(np.concatenate(sents)) * 0.5
                 out = sim.run(sents, replies[0], path, owner=w, owner_at=2.0)
                 res.append(check(not out["stopped"], f"[{path}] {voice} says {words!r}: carries on",
                                  f"barge-ins {out['barge_ins']}" + (f", stopped by {out['by']}" if out["stopped"] else "")))
+            # Talking over it with something to say: the voice stops (no stop word needed) and the
+            # owner's words, from the first one, are the next turn.
+            for voice, words, key in [("Daniel", "Wait, what about the iOS build?", "ios"),
+                                      ("Samantha", "Actually, make it Thursday instead.", "thursday"),
+                                      ("Karen", "No, I meant the other paywall test.", "meant"),
+                                      ("Rishi", "Can you check the Android logs first?", "logs")]:
+                w = say_16k(voice, words, tmp)
+                w = w / active_rms(w) * active_rms(echo_path(np.concatenate(sents), path)
+                                                   if path != "headphones" else np.concatenate(sents)) * \
+                    (0.5 if path == "headphones" else 2.0)
+                out = sim.run(sents, replies[0], path, owner=w, owner_at=2.0)
+                got = (out["floor"] or "").lower()
+                ok = out["stopped"] and "(floor)" in (out["by"] or "") and key in got
+                res.append(check(ok, f"[{path}] {voice} says {words!r}: takes the floor",
+                                 f"stopped by {out['by']}, next turn heard {out['floor']!r}"))
+                old = sim.run(sents, replies[0], path, owner=w, owner_at=2.0, end="word")
+                res.append(check(not old["stopped"], f"[{path}] {voice} says {words!r}, word mode: carries on "
+                                 "(the old behaviour)", f"stopped by {old['by']}", info=True))
     whisper.stop()
     return res
 

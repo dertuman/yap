@@ -63,6 +63,21 @@ def trace_kind(kind):
     return f
 
 
+DRY = None  # the door's dry-run file for this run
+
+
+def door_sent(n, needle):
+    def f(turns, log):
+        lines = [json.loads(l).get("text", "") for l in DRY.read_text().splitlines()] if DRY and DRY.exists() else []
+        new = lines[door_sent.seen:]
+        door_sent.seen = len(lines)
+        return (len(new) == n and all(needle in t.lower() for t in new), f"door sends={new}")
+    return f
+
+
+door_sent.seen = 0
+
+
 SCRATCH = Path(tempfile.mkdtemp(prefix="pushkin-live-")) / "pushkin-scratch.txt"
 
 
@@ -107,10 +122,19 @@ def cleanup():
 SCENARIOS = [
     ("meetings", [("say", "Pushkin. Do I have any meetings today?"), ("send",), ("until", "conv voice-done", 20)],
      route_is("meetings", "meetings+open")),
-    ("pauses never send, the key does",
-     [("say", "Pushkin. Open my [[slnc 3000]] Downloads folder [[slnc 3000]] in Finder."), ("wait", 6),
-      ("check", "no turn before Send"), ("send",), ("wait", 5)],
-     all_of(route_is("folder", "agent"), turn_count(1))),  # whisper may glue words across a 3 s pause
+    # The smart end of turn (default since 10.12): a pause that sounds finished sends, one mid-thought
+    # does not, and going on right after an auto-end continues the same turn. No key in these.
+    ("a mid-thought pause does not end the turn",
+     [("say", "Pushkin. Open my [[slnc 3000]] Downloads folder in Finder."), ("until", " heard (", 15), ("wait", 4)],
+     all_of(route_is("folder", "agent"), turn_count(1),
+            turn_field("text", lambda t: "downloads" in t.lower(), "text"))),
+    ("a finished pause sends without a key",
+     [("say", "Pushkin. What time is it?"), ("until", " heard (", 10), ("until", "conv voice-done", 15)],
+     all_of(route_is("time"), turn_count(1), log_has("by turn)"))),
+    ("going on after an auto-end continues the turn (one door send)",
+     [("say", "Pushkin. Tell the door to check the paywall spacing. [[slnc 1800]] On small phones only."),
+      ("until", "conv door", 20), ("wait", 2)],
+     all_of(route_is("door"), trace_kind("door-held"), door_sent(1, "small phones"))),
     # Spoken end words (owner, 01.12 23:02 and 23:20): no key is pressed in these four.
     ("over sends without a key",
      [("say", "Pushkin. Open a card for the referral bug, over."), ("until", " heard (", 15),
@@ -124,12 +148,8 @@ SCENARIOS = [
     ("over keeps the first over",
      [("say", "Pushkin. Hand it over to Dan, over."), ("until", " heard (", 15), ("until", "conv voice-done", 40)],
      all_of(turn_count(1), turn_field("text", lambda t: re.search(r"\bover to dan\W*$", t, re.I) is not None, "text"))),
-    ("mid-sentence pause, no end word, waits for the key",
-     [("say", "Pushkin. Remind me to call [[slnc 3000]] the bank tomorrow morning."), ("wait", 8),
-      ("check", "no turn before the key"), ("drop",), ("wait", 3)],
-     all_of(turn_count(0), log_has("discarded (dropped)"))),
     ("Escape drops it",
-     [("say", "Pushkin. What time [[slnc 2000]] is it?"), ("wait", 1), ("drop",), ("wait", 4)],
+     [("say", "Pushkin. What time [[slnc 700]] is it"), ("drop",), ("wait", 4)],
      all_of(turn_count(0), log_has("discarded"))),
     # A turn dropped by mistake (a stray Escape lost a QuickShot request, owner 06.12): its words
     # are kept, the log says what dropped it, and Send Dropped Words delivers them.
@@ -157,6 +177,10 @@ SCENARIOS = [
      [("say", "Pushkin. Tell me a five sentence story about a cat on a boat."), ("send",), ("until", "conv speaking", 40),
       ("wait", 1.8), ("say", "Stop."), ("wait", 5)],
      trace_kind("barge-in")),
+    ("talking over the reply takes the floor",
+     [("say", "Pushkin. Tell me a five sentence story about a cat on a boat."), ("until", "conv speaking", 40),
+      ("wait", 1.8), ("say", "Wait, what is the cat called?"), ("until", "barge-in-floor", 10), ("wait", 8)],
+     all_of(log_has("(floor)"), turn_field("text", lambda t: "called" in t.lower(), "text"))),
     ("refused risky action",
      [("say", "Pushkin. Buy the cheapest USB C cable on Amazon in Chrome."), ("send",), ("until", "conv voice-done", 30)],
      all_of(route_is("refused-buy"), trace_kind("gate"))),
@@ -199,7 +223,22 @@ def wait_for(p, off, needle, timeout):
     return False
 
 
+def owner_quiet(quiet=120, timeout=1800):
+    """Quitting Yap mid-dictation loses it (10.12): wait until no dictation for `quiet` s."""
+    end = time.time() + timeout
+    while time.time() < end:
+        tail = LOG.read_text(errors="ignore")[-20000:].splitlines() if LOG.exists() else []
+        holds = [l for l in tail if any(k in l for k in (" hold dictation", " release dictation", " engine started"))]
+        last = holds[-1] if holds else ""
+        when = time.mktime(time.strptime(last[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone if last else 0
+        if not last.endswith("hold dictation") and time.time() - when >= quiet:
+            return
+        time.sleep(5)
+    sys.exit("the owner kept dictating: Yap not restarted")
+
+
 def restart_yap():
+    owner_quiet()
     sh("osascript", "-e", 'quit app "Yap"')
     for _ in range(40):
         if sh("pgrep", "-x", "Yap").returncode:
@@ -234,6 +273,8 @@ def main():
                 sh("say", "-v", "Daniel", "-o", str(p), "--data-format=LEI16@16000", s[1], check=True)
                 clips[s[1]] = p
     dry = tmp / "door-dry.jsonl"
+    global DRY
+    DRY = dry
     saved = {k: sh("defaults", "read", DOMAIN, k) for k in ("pushkinArgs", "pushkinTraceText", "pushkinTestMeeting")}
     results = []
     only = sys.argv[1:]

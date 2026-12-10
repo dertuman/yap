@@ -20,7 +20,7 @@ fi
 [[ -x .venv/bin/python ]] || uv venv -q -p 3.12 .venv
 # Talk-back engines (engine/talkback.py): kokoro-mlx on Apple Silicon (mlx-audio, misaki + spaCy for
 # text to phones), kokoro-int8 (sherpa-onnx) everywhere and as its fallback.
-DEPS=(vosk sounddevice numpy soundfile sherpa-onnx==2.0.3)
+DEPS=(vosk sounddevice numpy soundfile sherpa-onnx==2.0.3 onnxruntime)
 [[ $(uname -m) == arm64 ]] && DEPS+=(mlx-audio==0.6.10 misaki==0.9.4 num2words spacy
   "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl")
 uv pip install -q -p .venv "${DEPS[@]}"
@@ -51,6 +51,19 @@ if [[ $(uname -m) == arm64 && ! -f .models/$KM/kokoro-v1_0.safetensors ]]; then
     revision='a71e4d38b236d968966a2002c4c895dbd12b1c3c', local_dir='.models/$KM',
     allow_patterns=['config.json', 'kokoro-v1_0.safetensors', 'voices/a*', 'voices/b*'])"
 fi
+# End of turn (engine/turn.py): Smart Turn v3.2 (pipecat-ai, BSD-2) and Silero VAD (MIT), 11 MB, pinned
+# by hash. Without them the engine falls back to the end word and the key.
+ST=.models/smart-turn-v3
+mkdir -p $ST
+fetch() {  # url file sha256
+  [[ -f $ST/$2 ]] && shasum -a 256 $ST/$2 | grep -q $3 && return
+  curl -sSL -o $ST/$2.tmp "$1" && shasum -a 256 $ST/$2.tmp | grep -q $3 && mv $ST/$2.tmp $ST/$2 \
+    || { rm -f $ST/$2.tmp; echo "warning: $2 failed to download or verify; end of turn stays on the end word" >&2; }
+}
+fetch https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx smart-turn-v3.2-cpu.onnx \
+  2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f
+fetch https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx silero_vad.onnx \
+  f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31
 
 # Runtime outside ~/Documents (a protected folder: reading it would make macOS ask the owner).
 RT="$HOME/Library/Application Support/PushkinVoice/runtime"
@@ -59,6 +72,7 @@ rsync -a --delete --exclude __pycache__ engine assets bin "$RT/"
 rsync -a .models/vosk-model-small-en-us-0.15 .models/vosk-model-en-us-0.22-lgraph "$RT/.models/"
 rsync -a --exclude 'lexicon-*.txt' --exclude '*-zh.*' --exclude '*.tmp' .models/$K "$RT/.models/"
 [[ -d .models/$KM ]] && rsync -a --exclude .cache .models/$KM "$RT/.models/"
+rsync -a --exclude '*.tmp' --exclude '*.md' $ST "$RT/.models/"
 [[ -x "$RT/.venv/bin/python" ]] || uv venv -q -p 3.12 "$RT/.venv"
 uv pip install -q -p "$RT/.venv" "${DEPS[@]}"
 # This Mac's door (scripts/door names its folder after the hardware UUID), never the newest of all:
