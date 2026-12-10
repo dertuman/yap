@@ -729,7 +729,7 @@ function decisionHome(c) {
       <div class="tile-top"><span>${icon(k.icon)}${esc(k.label)}</span>${stateLabel(state)}</div>
       <h2 class="cue-q">${esc(x.question || x.conclusion)}</h2>
       <p class="tile-effect">${needs ? effect : esc(state.label)}${needs && x.repo ? ` · ${esc(x.repo)}` : ''}</p>
-      <div class="tile-actions">${needs ? `<button class="cue-go" data-act="home-go" data-cp="${x.id}" aria-label="${esc(yes+': '+x.question)}">${yes}${active ? '<kbd>Y</kbd>' : ''}</button><button class="cue-skip" data-act="cp-skip" data-cp="${x.id}">Skip${active ? '<kbd>N</kbd>' : ''}</button>` : `<span class="tile-result">${stateLabel(state)}</span>`}<button class="tile-details" data-act="cp-open" data-cp="${x.id}">Details</button></div>
+      <div class="tile-actions">${needs ? `<button class="cue-go" data-act="home-go" data-cp="${x.id}" aria-label="${esc(yes+': '+x.question)}">${yes}${active ? '<kbd>Y</kbd>' : ''}</button>${x.kind === 'agent' ? `<button class="cue-skip" data-act="cp-note" data-cp="${x.id}">Note</button>` : ''}<button class="cue-skip" data-act="cp-skip" data-cp="${x.id}">Skip${active ? '<kbd>N</kbd>' : ''}</button>` : `<span class="tile-result">${stateLabel(state)}</span>`}<button class="tile-details" data-act="cp-open" data-cp="${x.id}">Details</button></div>
     </article>`;
   }).join('');
   return `<section class="decision-home"><div class="home-heading"><div><h1>${pending ? 'Your next decisions' : items.length ? 'All caught up' : 'Listening for agreements'}</h1><p>${pending ? `${pending} waiting. Choose what happens next.` : items.length ? 'Your decisions stay here as the work progresses.' : 'Decisions will appear here as you talk.'}</p></div><div class="home-keys"><kbd>Y</kbd> take <kbd>N</kbd> skip <button data-act="cue-next">Next <kbd>J</kbd></button><button data-act="cue-edit">Edit <kbd>E</kbd></button></div></div><div class="decision-grid">${tiles || '<p class="home-empty">Keep talking. You can also write a task with <kbd>T</kbd>.</p>'}</div>${c.endedAt ? '<div class="overview-actions"><button class="btn" data-act="copy-summary">Preview summary</button><button class="btn" data-act="followup">Draft a follow-up…</button><button class="btn" data-act="recap">Record in memory…</button></div>' : ''}</section>`;
@@ -795,7 +795,7 @@ function card(c, x) {
   const teaser = x.error && x.status === 'failed' ? x.error : x.reply || (x.kind !== 'agent' ? x.conclusion : '');
   const act = (name, label, ic, cls = '') => `<button class="btn small ${cls}" data-act="${name}" data-cp="${x.id}">${ic ? icon(ic) : ''}${label}</button>`;
   const acts = [];
-  if (x.status === 'pending') acts.push(act('cp-go', k.go, 'check', 'primary'), act('cp-skip', 'Skip', 'x'));
+  if (x.status === 'pending') acts.push(act('cp-go', k.go, 'check', 'primary'), ...(x.kind === 'agent' ? [act('cp-note', 'Note', 'note')] : []), act('cp-skip', 'Skip', 'x'));
   if (x.status === 'failed') acts.push(act('cp-retry', 'Try again', 'retry', 'primary'));
   if (['skipped', 'superseded'].includes(x.status)) acts.push(act('cp-restore', 'Restore decision', 'undo'));
   if (x.status === 'kept' && x.kind === 'human') acts.push(act(done ? 'cp-undone' : 'cp-done', done ? 'Not done yet' : 'Mark done', 'check', done ? '' : 'primary'));
@@ -1497,6 +1497,13 @@ const ACT = {
   'cp-open': (el) => openCard(el.dataset.cp),
   'cp-go': (el) => reviewTask(el.dataset.cp),
   'cp-skip': (el) => decide(el.dataset.cp, 'skip'),
+  'cp-note'(el) {
+    const cp = cur()?.checkpoints.find(x => x.id === el.dataset.cp);
+    if (cp?.status !== 'pending') return;
+    if (!cp.conclusion) cp.conclusion = cp.question;
+    cp.kind = 'note';
+    decide(cp.id, 'go', { kind: 'note', conclusion: cp.conclusion });
+  },
   'cp-restore': (el) => decide(el.dataset.cp, 'restore'),
   'cp-retry': (el) => reviewTask(el.dataset.cp, 'retry'),
   'cp-done': (el) => decide(el.dataset.cp, 'done'),
