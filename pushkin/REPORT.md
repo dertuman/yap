@@ -133,7 +133,7 @@ At equal delay Smart Turn roughly halves the cut-offs of plain silence (1.2 s: 1
 
 ### Barge-in (`tests/talkback_test.py` part 4, simulated echo paths, real whisper)
 - Same as the committed engine on stop words: 86/89 both (the same 3 misses: a quiet "Shh", "Quiet" and "Okay, stop" only 6 dB over room echo, where the loudness detector never fires). Voice never cut itself off: 50/50.
-- New: talking over it takes the floor, 11/12 (the miss is the same detector limit: room echo, owner 6 dB over it). Backchannels carry on 12/12. Full suite 129/133.
+- New: talking over it takes the floor, 11/12 and 10/12 on two runs (the misses are the same detector limit: in room echo the loudness detector never fires for some voices). Backchannels carry on 12/12. Full suite 129/133 and 128/133.
 
 ### Live in Yap (`tests/converse_live_test.py`, installed app, speech into BlackHole, replies to a silent sink)
 - 13 scenarios: 11/13 on the first pass. The two failures were real bugs, now fixed: a short "tell the door ..." turn still ended on a plain 1.5 s pause (no continue window, so the door got half the message), and in streaming mode a floor take left the old voice's "speech" hold unreleased and its stop unreported (wake could stay deaf if the new turn had no reply). After the fixes: the five end-of-turn and floor scenarios 5/5 (mid-thought pause kept, finished pause sent by turn, going on gives one door send, talking over takes the floor, door handoff).
