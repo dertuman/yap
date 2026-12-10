@@ -368,8 +368,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(listen)
         let auto = NSMenuItem(title: "Send After a Pause", action: #selector(togglePushkinAutoSend), keyEquivalent: "")
         auto.target = self
-        auto.state = pushkin.autoSend ? .on : .off
-        auto.toolTip = "On: 8 s of quiet sends without \u{201C}over\u{201D}.\nOff: only \u{201C}over\u{201D} ends it, or 2 minutes of quiet after a closing sound."
+        if pushkin.conversation {
+            auto.state = pushkin.turnOnPause ? .on : .off
+            auto.toolTip = "On: a pause that sounds finished sends (about 1 s). Keep talking within 3 s and it carries on.\nOff: only \u{201C}over\u{201D}, \u{201C}roger\u{201D} or the send key ends it."
+        } else {
+            auto.state = pushkin.autoSend ? .on : .off
+            auto.toolTip = "On: 8 s of quiet sends without \u{201C}over\u{201D}.\nOff: only \u{201C}over\u{201D} ends it, or 2 minutes of quiet after a closing sound."
+        }
         menu.addItem(auto)
         let convo = NSMenuItem(title: "Conversation Mode", action: #selector(togglePushkinConversation), keyEquivalent: "")
         convo.target = self
@@ -403,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let sentSound = NSMenuItem(title: "Sound When Sent", action: #selector(togglePushkinSentSound), keyEquivalent: "")
         sentSound.target = self
         sentSound.state = Settings.shared.sentSoundEnabled ? .on : .off
-        sentSound.toolTip = "A short sound when \u{201C}over\u{201D} or the send key sends a request.\nMuted Mac: the screen still shows Sent."
+        sentSound.toolTip = "A short sound when a request is sent (a finished pause, \u{201C}over and out\u{201D} or the send key).\nMuted Mac: the screen still shows Sent."
         menu.addItem(sentSound)
         if Settings.shared.sentSoundEnabled { menu.addItem(sentVolumeItem()) }
         if pushkin.speaking {
@@ -451,7 +456,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func togglePushkinSentSound() { Settings.shared.sentSoundEnabled.toggle() }
     @objc private func togglePushkin() { pushkin.toggleMute() }
-    @objc private func togglePushkinAutoSend() { pushkin.autoSend.toggle() }
+    @objc private func togglePushkinAutoSend() {
+        if pushkin.conversation { pushkin.turnOnPause.toggle() } else { pushkin.autoSend.toggle() }
+    }
     @objc private func togglePushkinConversation() { pushkin.conversation.toggle() }
     @objc private func setPushkinTalkback(_ sender: NSMenuItem) {
         if let mode = sender.representedObject as? String { pushkin.talkback = mode }

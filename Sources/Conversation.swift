@@ -20,6 +20,10 @@ final class Conversation {
     private var pendingAnnouncements: [String] = []
     /// The turn being recorded: whisper partials for any other (late, from an ended turn) are ignored.
     private var listeningTurn: String?
+    /// A turn ended by a pause can still go on for a few seconds: its door send (the one thing that
+    /// cannot be taken back) waits that long, and a continuation cancels it.
+    private var pendingDoor: (turn: String, text: String, work: DispatchWorkItem)?
+    private var continueSeconds = 0.0
 
     /// No open mic after a reply: every request starts with the wake word (owner, 01.12). Only the
     /// confirm gate listens for its yes or no without one.
@@ -58,12 +62,28 @@ final class Conversation {
                 timing["underruns"] = e["underruns"]
                 timing["max_gap"] = e["max_gap"]
             }
+        case "continuing":
+            // The owner went on within the window: the door send waits for the end of what they add
+            // (or 3 minutes, the longest a turn runs).
+            if let p = pendingDoor, turn == p.turn {
+                p.work.cancel()
+                let work = DispatchWorkItem { [weak self] in self?.flushHeldDoor(p.turn, send: true) }
+                pendingDoor = (p.turn, p.text, work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: work)
+                trace("door-held", ["turn": p.turn])
+            }
+        case "continue-done":
+            // Merged: the longer turn was routed already. "Scratch that": all of it goes. Nothing usable
+            // said (a cough): the first part goes now.
+            if let t = turn { flushHeldDoor(t, send: e["merged"] as? Bool != true && e["dropped"] as? Bool != true) }
         case "speech-stopped":
             // Stopped by voice ("stop") or a dictation: the turn's work stops too.
             if let by = e["by"] as? String, by.hasPrefix("heard") {
                 trace("barge-in", ["turn": turn ?? "", "after": e["after"] ?? 0])
                 if let t = turn, t == current { agent.cancel(); endTurn(t, followup: 0, quiet: true) }
-                overlay.show(heard: nil, answer: "Stopped", state: .idle)
+                // Talked over with something to say: the voice stops and the owner's words are the next turn.
+                if by.hasSuffix("(floor)") { overlay.show(heard: "", answer: listeningHint, state: .listening) }
+                else { overlay.show(heard: nil, answer: "Stopped", state: .idle) }
             }
         case "cancelled", "discarded":
             guard e["turn"] != nil else { break }
@@ -86,6 +106,12 @@ final class Conversation {
 
     private func handle(_ u: PushkinHost.Utterance) {
         let t0 = Date().timeIntervalSince1970
+        if let p = pendingDoor, u.continues == p.turn {
+            p.work.cancel()  // the owner went on: the longer turn goes instead
+            pendingDoor = nil
+            trace("door-held", ["turn": p.turn, "continued_by": u.turn])
+        }
+        continueSeconds = u.continueSeconds
         if let c = current, c != u.turn {
             // A new turn replaces the old one, unless it only answers the open question.
             if confirm == nil { agent.cancel(); host.cancelTurn(c) }
@@ -146,7 +172,7 @@ final class Conversation {
             return "refused-buy"
         }
         if let rest = Self.capture(Self.doorRE, text, raw: raw) {
-            toDoor(rest, turn: turn)
+            toDoor(rest, turn: turn, after: continueSeconds)
             return "door"
         }
         if Self.matches(Self.timeRE, text) {
@@ -394,13 +420,33 @@ final class Conversation {
 
     // MARK: door
 
-    func toDoor(_ text: String, turn: String?) {
+    private func flushHeldDoor(_ turn: String, send: Bool) {
+        guard let p = pendingDoor, p.turn == turn else { return }
+        p.work.cancel()
+        pendingDoor = nil
+        if send {
+            host.toDoor(p.text)
+            trace("door-sent-held", ["turn": turn])
+        }
+    }
+
+    func toDoor(_ text: String, turn: String?, after: Double = 0) {
         var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else {
             if let turn { say(turn, "What should I do?"); endTurn(turn) }
             return
         }
         t = t.prefix(1).uppercased() + t.dropFirst()
+        if after > 0, let turn {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.pendingDoor?.turn == turn else { return }
+                self.pendingDoor = nil
+                self.toDoor(t, turn: turn)
+            }
+            pendingDoor = (turn, t, work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + after, execute: work)
+            return
+        }
         host.toDoor(t)
         if let turn {
             say(turn, "On it.")

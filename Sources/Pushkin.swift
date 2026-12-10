@@ -25,9 +25,14 @@ final class PushkinHost {
         let textAt: Double      // wall clock the final transcript was ready
         let endpointMs: Int
         let whisperMs: Int
-        let reason: String      // what ended it: "phrase" ("over"), "key", "endpoint"...
-        /// Ended on purpose by the owner, so a request was sent: "over" or the send key.
-        var sent: Bool { reason == "phrase" || reason == "key" }
+        let reason: String      // what ended it: "turn" (a pause that sounded finished), "phrase", "key", "endpoint"...
+        /// The earlier turn this one goes on from (the owner spoke again right after a pause ended it):
+        /// it replaces that turn.
+        let continues: String?
+        /// Ended by a pause: speech in the next this-many seconds still continues it (0 otherwise).
+        let continueSeconds: Double
+        /// Ended by the owner (a finished-sounding pause, "over and out", the send key): a request was sent.
+        var sent: Bool { reason == "turn" || reason == "phrase" || reason == "key" }
     }
 
     private(set) var state = State.off
@@ -80,6 +85,17 @@ final class PushkinHost {
         set {
             defaults.set(newValue, forKey: "pushkinAutoSend")
             send("autosend \(newValue ? "on" : "off")")
+            onChange?()
+        }
+    }
+
+    /// Conversation mode: a pause that sounds finished ends the turn (the "smart" end, default), or only
+    /// "over", "roger" and the send key do (the old "word" end). Same as `turn_end` in the engine's config.json.
+    var turnOnPause: Bool {
+        get { defaults.string(forKey: "pushkinTurnEnd") != "word" }
+        set {
+            defaults.set(newValue ? "smart" : "word", forKey: "pushkinTurnEnd")
+            send("turnend \(newValue ? "smart" : "word")")
             onChange?()
         }
     }
@@ -288,6 +304,7 @@ final class PushkinHost {
         env["PUSHKIN_TALKBACK"] = talkback
         env["PUSHKIN_VOICE"] = String(voice)
         env["PUSHKIN_MODE"] = conversation ? "converse" : "door"
+        if let end = defaults.string(forKey: "pushkinTurnEnd") { env["PUSHKIN_TURN_END"] = end }
         // Yap plays the sent sound (its own setting and volume), so the engine skips its own.
         env["PUSHKIN_HOST_SENT_CUE"] = "1"
         if let device = defaults.string(forKey: "pushkinDevice") { env["PUSHKIN_DEVICE"] = device }
@@ -379,7 +396,9 @@ final class PushkinHost {
                                   lastVoice: obj["last_voice"] as? Double ?? Date().timeIntervalSince1970,
                                   textAt: obj["text_at"] as? Double ?? Date().timeIntervalSince1970,
                                   endpointMs: obj["endpoint_ms"] as? Int ?? 0, whisperMs: obj["whisper_ms"] as? Int ?? 0,
-                                  reason: obj["reason"] as? String ?? "")
+                                  reason: obj["reason"] as? String ?? "",
+                                  continues: obj["continues"] as? String,
+                                  continueSeconds: obj["continue_s"] as? Double ?? 0)
                 appendLog("turn \(u.turn) heard (\(u.text.count) chars, endpoint \(u.endpointMs) ms, whisper \(u.whisperMs) ms, by \(u.reason))\n")
                 if u.sent { requestSent(u.text) }
                 onUtterance?(u)
@@ -483,7 +502,7 @@ final class PushkinHost {
 
     private static let conversationEvents: Set<String> = [
         "utterance", "partial", "first-audio", "voice-ready", "spoken", "speech-stopped", "followup", "door",
-        "voice-done", "cancelled", "discarded", "speaking",
+        "voice-done", "cancelled", "discarded", "speaking", "continuing", "continue-done",
     ]
 
     /// Sound (if on and audible) and the "Sent" flash, on every send. The sound plays after
