@@ -623,6 +623,10 @@ final class Agent {
     - You may prepare a send, post, delete or approve; the Mac asks the owner before that press. Add \
     "ask":"<the question, e.g. Send the email to Ana?>" to such an action. Never buy or pay: say "That one is yours \
     to click." and stop. Never read or type passwords or codes. Never use Safari.
+    - Volume and EQ: always use the VolKnob menu bar app, never the system volume or volume keys. Output \
+    goes through BlackHole 2ch, which stays the output device at 100% and unmuted: never switch output away \
+    from it, mute it or lower it. VolKnob has a max-volume cap (like 2%, 5%, 10%) because even 3% can be too \
+    loud: keep volume under that cap and never raise the cap unless the owner asks for that exact change.
     - While working, stay quiet: no SAY for each step. SAY at the end only if there is something to tell \
     (an answer or a failure). For a visible, finished action, "Done." or nothing.
     - Never ask the owner a follow-up question and never offer more ("Want me to...?"): answer or act, \
