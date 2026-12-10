@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build the talk-back lexicon for Kokoro: the stock US lexicon has gaps that sherpa-onnx skips in
 silence ("minutes" is missing, only "minute" is there). This adds every regular inflection of the
-words it does know (-s, -es, -ed, -ing, -er, -ers, -ly), the British list's words still missing, and the names the owner says every day. Anything still unknown is handled at speak time
+words it does know (-s, -es, -ed, -ing, -er, -ers, -ly), the British list's words still missing, and the names the owner says every day
+(engine/names.py, which kokoro-mlx reads too). Anything still unknown is handled at speak time
 (engine/talkback.py splits it into known pieces).
   build_lexicon.py [model_dir]     writes <model_dir>/lexicon-pushkin.sqlite (table lex: w, p)
 """
@@ -12,47 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / ".models/kokoro-int8-multi-lang-v1_0"
 
-# Misaki phones: A=eI, I=aI, O=oU, W=aU, Y=oI. Stress marks are separate tokens.
-NAMES = {
-    "pushkin": "p ˈ ʊ ʃ k ɪ n",
-    "ahorita": "ˌ ɑ h O ɹ ˈ i t ə",
-    "voks": "v ˈ ɑ k s",
-    "yap": "j ˈ æ p",
-    "anubix": "ə n ˈ u b ɪ k s",
-    "vintora": "v ɪ n t ˈ ɔ ɹ ə",
-    "talkartech": "t ˈ ɔ k ɑ ɹ t ˌ ɛ k",
-    "orbitcraft": "ˈ ɔ ɹ b ɪ t k ɹ ˌ æ f t",
-    "recado": "ɹ ə k ˈ ɑ d O",
-    "gyumolcs": "ʤ ˈ u m O l ʧ",
-    "learnmexicanslang": "l ˈ ɜ ɹ n m ˈ ɛ k s ɪ k ə n s l ˌ æ ŋ",
-    "testflight": "t ˈ ɛ s t f l ˌ I t",
-    "github": "ɡ ˈ ɪ t h ˌ ʌ b",
-    "vercel": "v ˈ ɜ ɹ s ə l",
-    "expo": "ˈ ɛ k s p O",
-    "supabase": "s ˈ u p ə b ˌ A s",
-    "amplitude": "ˈ æ m p l ɪ t ˌ u d",
-    "revenuecat": "ɹ ˈ ɛ v ə n ˌ u k ˌ æ t",
-    "mrr": "ˌ ɛ m ˌ ɑ ɹ ˈ ɑ ɹ",
-    "ios": "ˈ I ˌ O ˌ ɛ s",
-    "api": "ˌ A p ˌ i ˈ I",
-    "ui": "ˌ j u ˈ I",
-    "ota": "ˌ O t ˌ i ˈ A",
-    "eas": "ˌ i ˌ A ˈ ɛ s",
-    "ai": "ˌ A ˈ I",
-    "url": "ˌ j u ˌ ɑ ɹ ˈ ɛ l",
-    "pr": "ˌ p i ˈ ɑ ɹ",
-    "prs": "ˌ p i ˈ ɑ ɹ z",
-    "codex": "k ˈ O d ɛ k s",
-    "claude": "k l ˈ ɔ d",
-    "opus": "ˈ O p ə s",
-    "sonnet": "s ˈ ɑ n ɪ t",
-    "okay": "ˌ O k ˈ A",
-    "ok": "ˌ O k ˈ A",
-    "t3": "t ˈ i θ ɹ ˈ i",
-    "izzy": "ˈ ɪ z i",
-    "izzy's": "ˈ ɪ z i z",
-    "isabel": "ˈ ɪ z ə b ˌ ɛ l",
-}
+sys.path.insert(0, str(ROOT / "engine"))
+from names import NAMES  # noqa: E402  the names the owner says every day, shared with talkback
 
 VOICELESS = {"p", "t", "k", "f", "θ"}
 SIBILANT = {"s", "z", "ʃ", "ʒ", "ʧ", "ʤ"}

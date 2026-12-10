@@ -6,14 +6,22 @@ Pushkin speaks only when the owner's voice message was a question or asked for i
 for routine acks or worker results. Modes: off, questions (default), all.
 
 The spoken version is the first 1 to 3 sentences of the reply, with markdown, code, links, paths,
-ids and hashes taken out. The voice is Kokoro (82M, on device, sherpa-onnx), played on the default
-output so the system volume, mute and the owner's routing apply as to any sound.
+ids and hashes taken out. The voice is Kokoro (82M, on device), played on the default output so the
+system volume, mute and the owner's routing apply as to any sound. Two engines run it:
+  kokoro-mlx   (default) full-precision Kokoro on the Apple GPU through mlx-audio, misaki G2P, the
+               names in names.py inline and lexicon-pushkin.sqlite for words misaki lacks. A whole
+               sentence renders in 0.15 to 0.3 s, so replies are read in whole sentences.
+  kokoro-int8  the earlier voice: int8 Kokoro on the CPU through sherpa-onnx, about half real time,
+               so replies are cut at commas to start fast (int8 is what made it sound slurred).
+The engine comes from PUSHKIN_TTS, else "tts" in the runtime's config.json, else kokoro-mlx; if
+kokoro-mlx cannot load, the voice falls back to kokoro-int8 by itself.
 
   talkback.py speak [--sid 3] [--speed 1.0] [--out DIR] < text     speak (or write WAVs to DIR)
   talkback.py speak --control                                      as the engine runs it (see read_control)
   talkback.py serve [--sid 3]                                      conversation: warm, text streamed in (see serve)
   talkback.py summary < reply                                      print the spoken version
   talkback.py wants "<message>"                                    question / asked / -
+  talkback.py engine [kokoro-mlx|kokoro-int8]                      show or set the voice engine
 Speak prints JSON lines: {"event": "sentence", "i": n, "text": ...} then {"event": "spoken"}.
 """
 import argparse
@@ -28,11 +36,38 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 KOKORO = ROOT / ".models/kokoro-int8-multi-lang-v1_0"
+KOKORO_MLX = ROOT / ".models/kokoro-82m-mlx-bf16"
 LEXICON_DB = KOKORO / "lexicon-pushkin.sqlite"
+CONFIG = ROOT / "config.json"
+ENGINES = ("kokoro-mlx", "kokoro-int8")
+DEFAULT_ENGINE = "kokoro-mlx"
 MODES = ("off", "questions", "all")
 # Kokoro v1.0 speakers offered in Yap's menu (sid, name). Heart is the model's best-rated voice.
 VOICES = [(3, "Heart"), (2, "Bella"), (16, "Michael"), (14, "Fenrir"), (21, "Emma (British)"), (26, "George (British)")]
 DEFAULT_VOICE = 3
+# Kokoro v1.0's English voices in speaker-id order (the sid both engines and Yap's menu use).
+VOICE_NAMES = ("af_alloy af_aoede af_bella af_heart af_jessica af_kore af_nicole af_nova af_river af_sarah af_sky "
+               "am_adam am_echo am_eric am_fenrir am_liam am_michael am_onyx am_puck am_santa bf_alice bf_emma "
+               "bf_isabella bf_lily bm_daniel bm_fable bm_george bm_lewis").split()
+
+
+def engine_name():
+    name = os.environ.get("PUSHKIN_TTS")
+    if not name:
+        try:
+            name = json.loads(CONFIG.read_text()).get("tts")
+        except (OSError, ValueError):
+            name = None
+    return name if name in ENGINES else DEFAULT_ENGINE
+
+
+def set_engine(name):
+    try:
+        cfg = json.loads(CONFIG.read_text())
+    except (OSError, ValueError):
+        cfg = {}
+    cfg["tts"] = name
+    CONFIG.write_text(json.dumps(cfg) + "\n")
 
 # ---------------------------------------------------------------- when to speak
 ASKED_RE = re.compile(
@@ -318,8 +353,11 @@ class Lexicon:
 
 
 class Voice:
-    """Kokoro through sherpa-onnx. Loads per utterance with a lexicon of just its words: the full
+    """kokoro-int8: Kokoro through sherpa-onnx. Loads per utterance with a lexicon of just its words: the full
     one costs 1 GB resident, this costs about 550 MB for the few seconds of speaking, then nothing."""
+
+    engine = "kokoro-int8"
+    learns = True  # builds a lexicon of the words it will say (see serve)
 
     def __init__(self, sid=DEFAULT_VOICE, speed=1.0):
         self.sid, self.speed = sid, speed
@@ -354,6 +392,99 @@ class Voice:
         if len(x):
             x *= 0.7 / max(1e-4, float(np.abs(x).max()))  # peak -3 dBFS, like any normal sound
         return x, a.sample_rate
+
+
+class MlxVoice:
+    """kokoro-mlx: full-precision Kokoro on the Apple GPU (mlx-audio), text to phones by misaki.
+    Same face as Voice: build() is free (misaki needs no word list), render() a whole sentence."""
+    engine = "kokoro-mlx"
+    learns = False
+
+    def __init__(self, sid=DEFAULT_VOICE, speed=1.0):
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")  # never reach the network from the voice
+        import contextlib
+        import logging
+        import mlx_audio.tts.models.kokoro.pipeline as kp
+        from mlx_audio.tts.utils import load
+        from misaki import en
+        from names import NAMES
+
+        class NoEspeak:  # misaki's espeak fallback is replaced by Pushkin's lexicon (below)
+            class EspeakFallback:
+                def __init__(self, *a, **k):
+                    raise RuntimeError("not used")
+        kp._get_misaki_espeak = lambda: NoEspeak
+        if not (KOKORO_MLX / "config.json").exists():
+            raise FileNotFoundError(KOKORO_MLX)
+        self.speed = speed
+        self.name = VOICE_NAMES[sid] if 0 <= sid < len(VOICE_NAMES) else VOICE_NAMES[DEFAULT_VOICE]
+        self.lang = "b" if self.name[0] == "b" else "a"
+        self.names = {w: p.replace(" ", "") for w, p in NAMES.items()}
+        lex = Lexicon() if LEXICON_DB.exists() else None
+
+        def fallback(tok):  # a word misaki does not know: Pushkin's lexicon, its splits, then letters
+            p = lex.phones(tok.text) if lex else None
+            return (p.replace(" ", ""), 1) if p else (None, None)
+        logging.getLogger().setLevel(logging.ERROR)
+        with contextlib.redirect_stdout(sys.stderr):  # stdout carries only the JSON events
+            self.pipe = load(str(KOKORO_MLX))._get_pipeline(self.lang)
+        self.pipe.g2p = en.G2P(trf=False, british=self.lang == "b", fallback=fallback, unk="")
+        self.render(self, "Okay.")  # compile the GPU kernels before the first real sentence
+
+    def build(self, text):
+        return self
+
+    def inline(self, text):
+        """Owner names as misaki inline phones, [Izzy](/ˈɪzi/), so they win over its own guesses."""
+        def one(m):
+            p = self.names.get(m.group(0).lower())
+            return f"[{m.group(0)}](/{p}/)" if p else m.group(0)
+        return re.sub(r"[A-Za-z][A-Za-z']*", one, text)
+
+    def render(self, tts, sentence):
+        import numpy as np
+        parts = [np.asarray(r.audio, dtype=np.float32).reshape(-1)
+                 for r in self.pipe(self.inline(sentence), voice=self.name, speed=self.speed, split_pattern=None)
+                 if r.audio is not None]
+        x = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+        if len(x):
+            x = loudness_match(x)
+            # Kokoro pads each sentence with ~0.3 s of silence before and ~0.5 s after: keep 40 ms
+            # and 200 ms, so the first word starts at once and sentences follow at a natural pace.
+            loud = np.flatnonzero(np.abs(x) > 0.01)
+            if len(loud):
+                x = x[max(0, loud[0] - 960):loud[-1] + 4800]
+        return x, 24000
+
+
+ACTIVE_RMS = 0.14  # kokoro-int8's speech loudness at its -3 dBFS peak: the level the owner's volume is set for
+
+
+def loudness_match(x, rate=24000, knee=0.7):
+    """Full-precision Kokoro has more dynamics than int8: normalised to the same peak it plays
+    about 4 dB quieter. Bring its speech (100 ms frames within 20 dB of the loudest) to int8's
+    loudness, and round the few peaks above the knee off softly so nothing clips."""
+    import numpy as np
+    n = len(x) // (rate // 10) * (rate // 10)
+    if n == 0:
+        return x * (0.7 / max(1e-4, float(np.abs(x).max())))
+    f = np.sqrt(np.mean(x[:n].reshape(-1, rate // 10) ** 2, axis=1))
+    act = float(np.sqrt(np.mean(f[f > f.max() / 10] ** 2)))
+    y = x * (ACTIVE_RMS / max(act, 1e-5))
+    over = np.abs(y) > knee
+    y[over] = np.sign(y[over]) * (knee + (1 - knee) * np.tanh((np.abs(y[over]) - knee) / (1 - knee)))
+    return y.astype(np.float32)
+
+
+def make_voice(sid=DEFAULT_VOICE, speed=1.0, engine=None):
+    """The configured engine's voice; kokoro-mlx falls back to kokoro-int8 if it cannot load."""
+    engine = engine or engine_name()
+    if engine == "kokoro-mlx":
+        try:
+            return MlxVoice(sid, speed)
+        except Exception as ex:  # no mlx-audio / misaki / model, or not Apple Silicon
+            sys.stderr.write(f"talkback: kokoro-mlx unavailable ({ex!r}), using kokoro-int8\n")
+    return Voice(sid, speed)
 
 
 def write_wav(path, x, rate):
@@ -424,7 +555,7 @@ def read_control():
 
 def speak(text, sid, speed, out_dir=None):
     """Render sentence by sentence, playing each while the next renders."""
-    voice = Voice(sid, speed)
+    voice = make_voice(sid, speed)
     parts = [normalize(s) for s in sentences_of(text)] or [normalize(text)]
     parts = [p for p in parts if re.search(r"[A-Za-z]", p)]
     t0 = time.time()
@@ -569,14 +700,14 @@ def serve(sid, speed):
     import numpy as np
     import sounddevice as sd
     t0 = time.time()
-    voice = Voice(sid, speed)
+    voice = make_voice(sid, speed)
     try:
         cached = WORDS_FILE.read_text().split()
     except OSError:
         cached = []
     known = set(SEED_WORDS) | set(cached[-4000:])
     tts = voice.build(" ".join(sorted(known)))
-    emit(event="ready", took=round(time.time() - t0, 2), words=len(known))
+    emit(event="ready", took=round(time.time() - t0, 2), words=len(known), engine=voice.engine)
     inbox = queue.Queue()
 
     def reader():
@@ -654,6 +785,8 @@ def serve(sid, speed):
                 continue
             if item.get("end"):
                 break
+            if "words" in item and not voice.learns:
+                continue
             if "words" in item:
                 # A hint (the owner's own words, names on screen): learn them while the answer is
                 # still being worked out, so its text renders without a rebuild.
@@ -664,9 +797,12 @@ def serve(sid, speed):
                     tts = voice.build(" ".join(sorted(known)))
                     emit(event="rebuild", why="hint", new=len(new), took=round(time.time() - t1, 2))
                 continue
-            clauses = [normalize(c) for c in clauses_of(item.get("text", ""))]
-            if i == 0 and clauses:
-                clauses = first_piece(clauses[0]) + clauses[1:]
+            if voice.learns:
+                clauses = [normalize(c) for c in clauses_of(item.get("text", ""))]
+                if i == 0 and clauses:
+                    clauses = first_piece(clauses[0]) + clauses[1:]
+            else:  # fast enough to read whole sentences, which keeps their intonation
+                clauses = [normalize(c) for c in sentences_of(item.get("text", ""))]
             def wordset(cs):
                 return {w.lower() for c in cs for w in re.findall(r"[A-Za-z][A-Za-z']*", c)}
 
@@ -676,7 +812,7 @@ def serve(sid, speed):
                 words = wordset([s])
                 # One rebuild for every new word left in this text, done as late as possible: a
                 # first piece made of known words plays while the voice learns the rest.
-                if words - known:
+                if voice.learns and words - known:
                     new = wordset(clauses[n:]) - known
                     t1 = time.time()
                     known |= new
@@ -729,6 +865,8 @@ def main():
     vp.add_argument("--sid", type=int, default=DEFAULT_VOICE)
     vp.add_argument("--speed", type=float, default=1.0)
     sub.add_parser("summary")
+    ep = sub.add_parser("engine")
+    ep.add_argument("name", nargs="?", choices=ENGINES)
     wp = sub.add_parser("wants")
     wp.add_argument("text")
     args = ap.parse_args()
@@ -744,6 +882,10 @@ def main():
         serve(args.sid, args.speed)
     elif args.cmd == "summary":
         print(spoken_summary(sys.stdin.read()))
+    elif args.cmd == "engine":
+        if args.name:
+            set_engine(args.name)
+        print(engine_name())
     else:
         print(wants_reply(args.text) or "-")
 

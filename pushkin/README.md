@@ -31,9 +31,13 @@ Talk-back (Yap: Pushkin > Talk Back, `--talkback`, `talkback off|questions|all` 
 question or asked for it ("tell me", "read it back", "what do you think"); "Everything" reads every
 reply; routine Stop-hook acks never. The engine polls the door thread locally (`t3 thread show`, no
 model cost) for the run its message started and speaks the first 1-3 sentences, with paths, ids,
-URLs and markdown taken out (`engine/talkback.py summary`). Voice: Kokoro on device (sherpa-onnx,
-`--voice`, six voices in the menu), played in-process on the default output, so system volume
-and routing apply. While it speaks wake is held, and saying "stop", "quiet", "shh" or "enough"
+URLs and markdown taken out (`engine/talkback.py summary`). Voice: Kokoro on device (`--voice`, six
+voices in the menu), played in-process on the default output, so system volume and routing apply.
+Engine `kokoro-mlx` (default): full-precision Kokoro on the Apple GPU (mlx-audio), a sentence in
+0.15-0.3 s, read whole. `kokoro-int8`: the earlier sherpa-onnx voice (int8, CPU, slurred), also the
+automatic fallback. Switch: `runtime/.venv/bin/python runtime/engine/talkback.py engine kokoro-int8`
+(or `kokoro-mlx`) in ~/Library/Application Support/PushkinVoice, or `PUSHKIN_TTS`; the next reply uses it.
+Names the owner says (`engine/names.py`, Izzy is IZ-ee) override both engines' pronunciation. While it speaks wake is held, and saying "stop", "quiet", "shh" or "enough"
 stops it with the cancel cue: a burst louder than its own echo pauses it, whisper reads the burst,
 anything else resumes. Said about as loud as the speakers it may be missed (loudness is the only
 cue); dictation, mute and Pushkin > Stop Speaking also stop it. `bin/pushkin-say [--urgent] text`

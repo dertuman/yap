@@ -18,7 +18,12 @@ if [[ "$1" == "--uninstall" ]]; then
 fi
 
 [[ -x .venv/bin/python ]] || uv venv -q -p 3.12 .venv
-uv pip install -q -p .venv vosk sounddevice numpy soundfile sherpa-onnx==2.0.3
+# Talk-back engines (engine/talkback.py): kokoro-mlx on Apple Silicon (mlx-audio, misaki + spaCy for
+# text to phones), kokoro-int8 (sherpa-onnx) everywhere and as its fallback.
+DEPS=(vosk sounddevice numpy soundfile sherpa-onnx==2.0.3)
+[[ $(uname -m) == arm64 ]] && DEPS+=(mlx-audio==0.6.10 misaki==0.9.4 num2words spacy
+  "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl")
+uv pip install -q -p .venv "${DEPS[@]}"
 mkdir -p .models
 for m in vosk-model-small-en-us-0.15 vosk-model-en-us-0.22-lgraph; do
   if [[ ! -d .models/$m ]]; then
@@ -39,6 +44,13 @@ if [[ ! -f .models/$K/model.int8.onnx ]]; then
 fi
 [[ -f .models/$K/lexicon-pushkin.sqlite ]] || .venv/bin/python tools/build_lexicon.py
 [[ -f assets/go.wav ]] || python3 tools/make_cues.py
+# kokoro-mlx: the same Kokoro v1.0 at full precision, English voices only (340 MB).
+KM=kokoro-82m-mlx-bf16
+if [[ $(uname -m) == arm64 && ! -f .models/$KM/kokoro-v1_0.safetensors ]]; then
+  .venv/bin/python -c "from huggingface_hub import snapshot_download as d; d('mlx-community/Kokoro-82M-bf16',
+    revision='a71e4d38b236d968966a2002c4c895dbd12b1c3c', local_dir='.models/$KM',
+    allow_patterns=['config.json', 'kokoro-v1_0.safetensors', 'voices/a*', 'voices/b*'])"
+fi
 
 # Runtime outside ~/Documents (a protected folder: reading it would make macOS ask the owner).
 RT="$HOME/Library/Application Support/PushkinVoice/runtime"
@@ -46,15 +58,20 @@ mkdir -p "$RT"
 rsync -a --delete --exclude __pycache__ engine assets bin "$RT/"
 rsync -a .models/vosk-model-small-en-us-0.15 .models/vosk-model-en-us-0.22-lgraph "$RT/.models/"
 rsync -a --exclude 'lexicon-*.txt' --exclude '*-zh.*' --exclude '*.tmp' .models/$K "$RT/.models/"
+[[ -d .models/$KM ]] && rsync -a --exclude .cache .models/$KM "$RT/.models/"
 [[ -x "$RT/.venv/bin/python" ]] || uv venv -q -p 3.12 "$RT/.venv"
-uv pip install -q -p "$RT/.venv" vosk sounddevice numpy sherpa-onnx==2.0.3
+uv pip install -q -p "$RT/.venv" "${DEPS[@]}"
 # This Mac's door (scripts/door names its folder after the hardware UUID), never the newest of all:
 # another machine's or the cloud twin's door folder syncs in too, and its thread does not exist here
 # (06.12: every message failed with "Thread mcp:launch:... was not found").
 MID=$(ioreg -rd1 -c IOPlatformExpertDevice | awk -F'"' '/IOPlatformUUID/{print tolower(substr($4,1,8))}')
 THREAD=$(cat "$ROOT/../../memory/door/${DOOR_MACHINE:-$MID}/thread" 2>/dev/null)
 if [[ -n "$THREAD" ]] && "$HOME/.t3/bin/t3" thread show "$THREAD" >/dev/null 2>&1; then
-  printf '{"thread": "%s"}\n' "$THREAD" > "$RT/config.json"
+  # keeps the other keys (tts: the voice engine, set with `talkback.py engine`)
+  python3 -c 'import json,sys; p=sys.argv[1]
+try: c=json.load(open(p))
+except Exception: c={}
+c["thread"]=sys.argv[2]; open(p,"w").write(json.dumps(c)+"\n")' "$RT/config.json" "$THREAD"
 else
   echo "warning: no door thread for this Mac (memory/door/${DOOR_MACHINE:-$MID}/thread), kept $(cat "$RT/config.json" 2>/dev/null)" >&2
 fi
