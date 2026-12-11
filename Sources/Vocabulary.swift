@@ -1,5 +1,106 @@
 import Foundation
 
+/// A knowledge-based Voice Profile shared across Yap, Command Web, Command Android, and Kingdoms.
+struct VoiceProfile: Codable, Equatable {
+    let id: String
+    var name: String
+    var description: String
+    var languages: [String]
+    var vocabulary: [String]
+    var style: String      // "work" | "casual" | "verbatim"
+    var instructions: String
+    var isDefault: Bool
+}
+
+struct VoiceProfileStore: Codable {
+    var activeProfileId: String
+    var profiles: [VoiceProfile]
+
+    static var url: URL {
+        Vocabulary.directory.appendingPathComponent("profiles.json")
+    }
+
+    static let builtIns: [VoiceProfile] = [
+        VoiceProfile(
+            id: "work-dev",
+            name: "Work / Dev",
+            description: "Repos, products, tools, and EN/ES/DE code-switching",
+            languages: ["en", "es", "de"],
+            vocabulary: [
+                "Ahorita", "VOKS", "Anubix", "TalkarTech", "Pilot", "Pushkin",
+                "Command Android", "Kingdoms", "TanStack", "Genau", "Vintora",
+                "OrbitCraft", "Recado", "T3 Code", "Claude", "Codex",
+            ],
+            style: "work",
+            instructions: "Keep technical terms, repo slugs, and product names exact.",
+            isDefault: true
+        ),
+        VoiceProfile(
+            id: "casual-friends",
+            name: "Casual / Friends",
+            description: "Relaxed natural phrasing, slang-friendly, no stiff punctuation",
+            languages: ["en", "es", "de"],
+            vocabulary: ["Izzy", "Isabel", "Genau", "Ahorita", "güey", "neta", "chido", "qué onda"],
+            style: "casual",
+            instructions: "Keep it natural and relaxed like texting a friend.",
+            isDefault: false
+        ),
+        VoiceProfile(
+            id: "espanol-spanglish",
+            name: "Español / Spanglish",
+            description: "Natural Mexican Spanish with English code-switching",
+            languages: ["es", "en"],
+            vocabulary: ["Ahorita", "VOKS", "Anubix", "TalkarTech", "Izzy", "qué onda", "órale", "neta", "güey", "chido", "CDMX"],
+            style: "casual",
+            instructions: "Transcribe natural Mexican Spanish and English code-switching.",
+            isDefault: false
+        ),
+        VoiceProfile(
+            id: "deutsch",
+            name: "Deutsch",
+            description: "German with English tech and product terms",
+            languages: ["de", "en"],
+            vocabulary: ["Genau", "Alles klar", "TalkarTech", "Ahorita", "Anubix", "VOKS", "Pilot", "Pushkin", "Kingdoms", "TanStack"],
+            style: "work",
+            instructions: "Transcribe German naturally while keeping English software names intact.",
+            isDefault: false
+        ),
+    ]
+
+    static func defaultStore() -> VoiceProfileStore {
+        VoiceProfileStore(activeProfileId: "work-dev", profiles: builtIns)
+    }
+
+    static func load() -> VoiceProfileStore {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(VoiceProfileStore.self, from: data),
+              !decoded.profiles.isEmpty else {
+            return defaultStore()
+        }
+        return decoded
+    }
+
+    func save() {
+        try? FileManager.default.createDirectory(at: Vocabulary.directory, withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(self) {
+            try? data.write(to: Self.url, options: .atomic)
+        }
+    }
+
+    func resolve(_ requestedId: String?) -> VoiceProfile {
+        if let req = requestedId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !req.isEmpty,
+           let match = profiles.first(where: { $0.id.lowercased() == req }) {
+            return match
+        }
+        return profiles.first(where: { $0.id == activeProfileId })
+            ?? profiles.first(where: { $0.isDefault })
+            ?? profiles.first
+            ?? Self.builtIns[0]
+    }
+}
+
 /// Names and words Whisper should spell your way, applied to every dictation.
 /// Lives under ~/Library/Application Support/Yap/vocabulary as plain text:
 /// - words.txt: edited by hand. A bare line is a term ("Ahorita", "VOKS") that goes into
@@ -11,7 +112,8 @@ import Foundation
 /// Files are read on every take, so edits apply to the next dictation.
 struct Vocabulary {
     let terms: [String]
-    private let fixes: [[(pattern: NSRegularExpression, written: String)]]
+    private let wordFixes: [(pattern: NSRegularExpression, written: String)]
+    private let repoFixes: [(pattern: NSRegularExpression, written: String)]
 
     static let directory = URL(fileURLWithPath: NSString(
         string: "~/Library/Application Support/Yap/vocabulary"
@@ -19,9 +121,7 @@ struct Vocabulary {
     static var wordsURL: URL { directory.appendingPathComponent("words.txt") }
     static var reposURL: URL { directory.appendingPathComponent("repos.txt") }
 
-    /// A long list pulls unrelated speech toward it (at 20 names "oye güey" came out as
-    /// "oye, oye"), so only the first terms are used.
-    static let maxTerms = 16
+    static let maxTerms = 24
 
     static func load() -> Vocabulary {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -33,7 +133,7 @@ struct Vocabulary {
         return Vocabulary(words, repos)
     }
 
-    /// Each file is one pass of fixes, in order. Terms come from all of them, first file first.
+    /// Each file is one pass of fixes, in order (first file = words, remaining = repos).
     init(_ files: String...) {
         var terms: [String] = []
         var seen = Set<String>()
@@ -46,7 +146,8 @@ struct Vocabulary {
             passes.append(Self.compile(pairs))
         }
         self.terms = Array(terms.prefix(Self.maxTerms))
-        fixes = passes
+        self.wordFixes = passes.first ?? []
+        self.repoFixes = passes.dropFirst().flatMap { $0 }
     }
 
     private static func parse(_ text: String) -> ([String], [(String, String)]) {
@@ -59,7 +160,7 @@ struct Vocabulary {
             if parts.count == 2 {
                 let heard = parts[0].trimmingCharacters(in: .whitespaces)
                 let written = parts[1].trimmingCharacters(in: .whitespaces)
-                if !heard.isEmpty { pairs.append((heard, written)) }
+                if !heard.isEmpty && !written.isEmpty { pairs.append((heard, written)) }
             } else if parts.count == 1 {
                 terms.append(line)
             }
@@ -82,8 +183,7 @@ struct Vocabulary {
         }
     }
 
-    /// The terms as one sentence for Whisper's prompt, ahead of any style prompt. A bare
-    /// comma list made Whisper drop periods; a sentence keeps punctuation normal.
+    /// The terms as one sentence for Whisper's prompt, ahead of any style prompt.
     func prompt(before style: String? = nil) -> String {
         var sentence = ""
         if let last = terms.last {
@@ -94,12 +194,33 @@ struct Vocabulary {
         return sentence.isEmpty ? style : sentence + " " + style
     }
 
+    /// Builds a profile-aware prompt merging profile priority words with base vocabulary terms.
+    func prompt(for profile: VoiceProfile, before style: String? = nil) -> String {
+        var merged: [String] = []
+        var seen = Set<String>()
+        for term in profile.vocabulary + terms {
+            let clean = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, seen.insert(clean.lowercased()).inserted else { continue }
+            merged.append(clean)
+            if merged.count >= Self.maxTerms { break }
+        }
+        var parts: [String] = []
+        if let last = merged.last {
+            let list = merged.count > 1 ? merged.dropLast().joined(separator: ", ") + " and " + last : last
+            parts.append("I talk about: \(list).")
+        }
+        if let style, !style.isEmpty { parts.append(style) }
+        return parts.joined(separator: " ")
+    }
+
     /// Fixes known mishears. A lowercase word takes the capital of what it replaces
     /// ("Aurita" -> "Ahorita", "aurita" -> "ahorita"). Other casing and folder names
     /// with - or _ are kept exactly as written.
-    func apply(_ text: String) -> String {
+    func apply(_ text: String, profile: VoiceProfile? = nil) -> String {
+        let includeRepos = profile?.style != "casual"
+        let activeFixes = includeRepos ? (wordFixes + repoFixes) : wordFixes
         var out = text
-        for (pattern, written) in fixes.joined() {
+        for (pattern, written) in activeFixes {
             for match in pattern.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed() {
                 guard let range = Range(match.range, in: out) else { continue }
                 var replacement = written
@@ -110,46 +231,111 @@ struct Vocabulary {
                 out.replaceSubrange(range, with: replacement)
             }
         }
+        if profile?.style == "casual" {
+            let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sentences = trimmed.components(separatedBy: CharacterSet(charactersIn: ".!?"))
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            if sentences.count == 1, trimmed.hasSuffix("."), !trimmed.hasSuffix("..."), trimmed.count <= 120 {
+                out = String(trimmed.dropLast())
+            }
+        }
         return out
     }
 
     static let defaultWords = """
     # Words Yap should spell your way. Hold ⌥ in the Yap menu and click Edit Vocabulary… to open this.
-    # A bare line is a name Whisper leans toward. Only the first 16 are used: more names
-    # start pulling ordinary speech toward them.
+    # A bare line is a name Whisper/STT leans toward (up to 24 prioritized terms).
     # "heard -> written" fixes a mishear after transcription. Matches whole words, any case.
     # repos.txt next to this file turns spoken repo names into folder names (vocab-repos.sh).
 
     Ahorita
     VOKS
     Anubix
+    TalkarTech
+    Pilot
+    Pushkin
+    Command Android
+    Kingdoms
+    TanStack
+    Genau
     Recado
     Vintora
-    Orbitcraft
-    TalkarTech
-    Pushkin
-    Genau
+    OrbitCraft
     T3 Code
     Claude
-    Opus
     Codex
+    Izzy
+    Opus
     OpenCode
+    AnubisVets
+    Supabase
+    Vercel
+    Neon
+    Vosk
 
     aurita -> ahorita
     aureta -> ahorita
     aorita -> ahorita
     a orita -> ahorita
+    ahrita -> ahorita
     vox -> VOKS
     voks -> VOKS
+    vocs -> VOKS
+    anubis vets -> AnubisVets
+    anubis repo -> anubis
     anubics -> Anubix
     anubis x -> Anubix
+    a nubix -> Anubix
+    anubis -> Anubix
+    phone tilot -> Phone Pilot
+    tilot -> Pilot
+    tylot -> Pilot
+    pie lot -> Pilot
+    pylot -> Pilot
+    pylet -> Pilot
+    10stack -> TanStack
+    10 stack -> TanStack
+    ten stack -> TanStack
+    tanset -> TanStack
+    tan set -> TanStack
+    tancat -> TanStack
+    tan cat -> TanStack
+    tan stack -> TanStack
+    tanstack -> TanStack
+    command android -> Command Android
+    command web -> Command Web
+    genow -> genau
+    gen au -> genau
+    gnow -> genau
+    ga now -> genau
     open code -> OpenCode
     T-3 -> T3
+    t3 code -> T3 Code
+    t 3 code -> T3 Code
     Anthropical -> Anthropic
     talcartech -> TalkarTech
     talkar tech -> TalkarTech
-    orbit craft -> Orbitcraft
+    telcartech -> TalkarTech
+    telcar tech -> TalkarTech
+    takar tech -> TalkarTech
+    talker tech -> TalkarTech
+    orbit craft -> OrbitCraft
+    orbitcraft -> OrbitCraft
+    ventora -> Vintora
+    vintora solutions -> vintorasolutions
+    push kin -> Pushkin
+    push skin -> Pushkin
+    bushkin -> Pushkin
+    king doms -> Kingdoms
+    ricado -> Recado
     learn mexican slang -> learnmexicanslang
     hybrid athlete motivation -> hybridathletemotivation
+    izzie -> Izzy
+    izzi -> Izzy
+    superbase -> Supabase
+    supa base -> Supabase
+    versel -> Vercel
+    vercell -> Vercel
+    wosk -> Vosk
     """
 }

@@ -94,10 +94,21 @@ final class SpeechAPI {
         case ("OPTIONS", _):
             respond(c, 204, nil, origin: origin)
         case ("GET", "/v1/health"), ("GET", "/health"):
+            let store = VoiceProfileStore.load()
             whisperReady { [weak self] ready in
                 self?.respond(c, 200, ["ok": true, "ready": ready, "engine": "whisper.cpp", "model": Self.modelName,
-                                       "vocabulary_terms": Vocabulary.load().terms.count], origin: origin)
+                                       "vocabulary_terms": Vocabulary.load().terms.count,
+                                       "active_profile": store.activeProfileId], origin: origin)
             }
+        case ("GET", "/v1/profiles"):
+            let store = VoiceProfileStore.load()
+            let profiles = store.profiles.map { p -> [String: Any] in
+                ["id": p.id, "name": p.name, "description": p.description, "languages": p.languages,
+                 "vocabulary": p.vocabulary, "style": p.style, "instructions": p.instructions, "isDefault": p.isDefault]
+            }
+            respond(c, 200, ["activeProfileId": store.activeProfileId, "profiles": profiles], origin: origin)
+        case ("POST", "/v1/profiles"):
+            updateProfiles(r, c, origin: origin)
         case ("POST", "/v1/transcribe"):
             transcribe(r, c, origin: origin)
         default:
@@ -120,18 +131,36 @@ final class SpeechAPI {
         // Mono 16 kHz is what whisper-server reads; re-encode anything else.
         let audio = wav.channels == 1 ? r.body : Wav.data(wav.samples)
         let vocabulary = Vocabulary.load()
+        let store = VoiceProfileStore.load()
+        let profile = store.resolve(r.query["profile"])
         let partial = r.query["partial"] == "1"
         let started = Date()
-        transcriber.transcribe(audio: audio, prompt: vocabulary.prompt(), retries: partial ? 0 : 60) { [weak self] raw in
+        transcriber.transcribe(audio: audio, prompt: vocabulary.prompt(for: profile), retries: partial ? 0 : 60) { [weak self] raw in
             guard let self else { return }
             guard let raw else {
                 return self.respond(c, 503, ["error": "Whisper is not ready"], origin: origin)
             }
             let cleaned = Self.dropNonSpeech(raw)
-            self.respond(c, 200, ["text": vocabulary.apply(cleaned), "raw": raw, "speech": true,
+            self.respond(c, 200, ["text": vocabulary.apply(cleaned, profile: profile), "raw": raw, "speech": true,
+                                  "profileId": profile.id,
                                   "ms": Int(Date().timeIntervalSince(started) * 1000), "audio_s": seconds],
                          origin: origin)
         }
+    }
+
+    private func updateProfiles(_ r: HTTPRequest, _ c: NWConnection, origin: String?) {
+        guard let obj = try? JSONSerialization.jsonObject(with: r.body) as? [String: Any] else {
+            return respond(c, 400, ["error": "Body must be JSON"], origin: origin)
+        }
+        var store = VoiceProfileStore.load()
+        if let active = obj["activeProfileId"] as? String {
+            guard store.profiles.contains(where: { $0.id == active }) else {
+                return respond(c, 400, ["error": "Unknown profile"], origin: origin)
+            }
+            store.activeProfileId = active
+            store.save()
+        }
+        respond(c, 200, ["ok": true, "activeProfileId": store.activeProfileId], origin: origin)
     }
 
     private func whisperReady(_ done: @escaping (Bool) -> Void) {
@@ -166,7 +195,7 @@ final class SpeechAPI {
     /// Who may call from a browser. No Origin header: a local tool (curl, a script), allowed.
     static func allowed(origin: String?) -> Bool {
         guard let origin else { return true }
-        if origin == "https://command.talkartech.com" { return true }
+        if origin == "https://command.talkartech.com" || origin == "tauri://localhost" || origin == "http://tauri.localhost" { return true }
         let extra = UserDefaults.standard.stringArray(forKey: "speechAPIOrigins") ?? []
         if extra.contains(origin) { return true }
         guard let url = URL(string: origin), url.scheme == "http", let host = url.host else { return false }

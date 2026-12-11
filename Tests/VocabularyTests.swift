@@ -27,10 +27,20 @@ enum VocabularyTests {
         let many = (1...30).map { "Name\($0)" }.joined(separator: "\n")
         assert(Vocabulary(many).terms.count == Vocabulary.maxTerms)
 
-        // The shipped defaults parse and fix the mishear that started this.
+        // The shipped defaults parse and fix the mishears that started this.
         let defaults = Vocabulary(Vocabulary.defaultWords)
         assert(defaults.terms.first == "Ahorita")
         assert(defaults.apply("Maybe the Aureta web repo") == "Maybe the Ahorita web repo")
+        assert(defaults.apply("Hey TILOT open Anubis and check 10stack, tanset, genow") == "Hey Pilot open Anubix and check TanStack, TanStack, genau")
+        assert(defaults.apply("Anubis vets is separate from Anubis") == "AnubisVets is separate from Anubix")
+
+        // Voice profiles steer prompt terms and casual style skips repo-slug rewrites.
+        let store = VoiceProfileStore.defaultStore()
+        let casual = store.resolve("casual-friends")
+        assert(casual.id == "casual-friends")
+        assert(vocab.apply("Check ahorita web later.", profile: casual) == "Check ahorita web later")
+        let deutsch = store.resolve("deutsch")
+        assert(vocab.prompt(for: deutsch).contains("Genau"))
         print("Vocabulary tests passed")
     }
 }
