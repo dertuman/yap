@@ -6,17 +6,25 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-const BIN = process.env.WHISPER_BIN || '/opt/homebrew/bin/whisper-server';
-const MODELS = join(homedir(), 'Library/Application Support/Yap/models');
+const BIN = process.env.WHISPER_BIN
+  || ['/opt/homebrew/bin/whisper-server', '/usr/local/bin/whisper-server', '/usr/bin/whisper-server'].find(existsSync)
+  || '/opt/homebrew/bin/whisper-server';
+const MODEL_DIRS = [
+  process.env.CALLPILOT_WHISPER_MODELS,
+  join(homedir(), 'Library/Application Support/Yap/models'),
+  join(homedir(), '.cache/whisper-models'),
+].filter(Boolean);
 const FALLBACK = process.env.WHISPER_URL || 'http://127.0.0.1:8767';
 const IDLE_MS = 15 * 60_000;
 
 /** Strongest model on disk unless one is named: full large-v3 beats turbo on accents and code-switching. */
 export function callModel() {
   if (process.env.CALLPILOT_WHISPER_MODEL) return process.env.CALLPILOT_WHISPER_MODEL;
-  for (const name of ['ggml-large-v3.bin', 'ggml-large-v3-q5_0.bin', 'ggml-large-v3-turbo.bin', 'ggml-large-v3-turbo-q5_0.bin']) {
-    const p = join(MODELS, name);
-    if (existsSync(p)) return p;
+  for (const dir of MODEL_DIRS) {
+    for (const name of ['ggml-large-v3.bin', 'ggml-large-v3-q5_0.bin', 'ggml-large-v3-turbo.bin', 'ggml-large-v3-turbo-q5_0.bin']) {
+      const p = join(dir, name);
+      if (existsSync(p)) return p;
+    }
   }
   return null;
 }

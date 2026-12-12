@@ -21,7 +21,7 @@ const url = new URL(arg('url', 'http://127.0.0.1:8768'));
 if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('Use a local Yap server URL.');
 const chrome = arg('chrome', process.env.CHROME_BIN) || [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
+  '/usr/local/bin/chromium-pw', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
 ].find(existsSync);
 if (!chrome) throw new Error('Chrome not found. Pass --chrome /path/to/chrome.');
 if (typeof WebSocket === 'undefined') throw new Error('This check needs Node with global WebSocket support (Node 22+).');
