@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "historyId": "667da6ac-6f27-44fb-bfb7-583e18f52895",
+  "currentRevision": "cca3743c-c0f8-47d5-be8c-e229fa05ccc9",
+  "pendingChanges": false,
+  "files": {
+    "README.md": {
+      "hash": "1a37e805dc7408e2af7dbb2997604f64933f6d6ce4f0525efdd930a9c63ade67",
+      "content": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/1a/1a37e805dc7408e2af7dbb2997604f64933f6d6ce4f0525efdd930a9c63ade67"
+    },
+    "assets/clip-approve.mp4": {
+      "hash": "f6b9251c934e2c3376f07bd5f425b6eefaca5264921b16ca87cc0626887f5977",
+      "content": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/f6/f6b9251c934e2c3376f07bd5f425b6eefaca5264921b16ca87cc0626887f5977"
+    },
+    "assets/clip-topics.mp4": {
+      "hash": "ba8af6d477c13993e3b7ebe36cec019157e7285509540a8a68249a79bae56520",
+      "content": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/ba/ba8af6d477c13993e3b7ebe36cec019157e7285509540a8a68249a79bae56520"
+    },
+    "assets/clip-transcript.mp4": {
+      "hash": "85da1935eb3cd0f6097cb8f2bcb295978ee054a65c99d273f0ee62b24933bcb1",
+      "content": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/85/85da1935eb3cd0f6097cb8f2bcb295978ee054a65c99d273f0ee62b24933bcb1"
+    },
+    "assets/gsap.min.js": {
+      "hash": "92bb9a96476f983d212a2bc4f54c889039c1696dd4461d40a736860938570fbb",
+      "content": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/92/92bb9a96476f983d212a2bc4f54c889039c1696dd4461d40a736860938570fbb"
+    },
+    "assets/logo.svg": {
+      "hash": "39f22ff521bab6bebd6185994e22b43c2f1f4c10bbf337294e7bad7d6d0e7016",
+      "content": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/39/39f22ff521bab6bebd6185994e22b43c2f1f4c10bbf337294e7bad7d6d0e7016"
+    },
+    "hyperframes.json": {
+      "hash": "df82ecb5090555a39e71a2a2f6f2d194bb2bf22d80dbadadb9d1287acdcf9fae",
+      "content": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/df/df82ecb5090555a39e71a2a2f6f2d194bb2bf22d80dbadadb9d1287acdcf9fae"
+    },
+    "index.html": {
+      "hash": "3b0239390db985e951379725db0a33586b15f2b7efa57464e683252893ade484",
+      "content": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/3b/3b0239390db985e951379725db0a33586b15f2b7efa57464e683252893ade484"
+    }
+  },
+  "revisions": {
+    "4a67d120-a5e6-4258-9b21-c5a6438c8260": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1796650784016,
+      "endedAt": 1796650784022,
+      "files": {
+        "assets/clip-approve.mp4": {
+          "before": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/17/174980c7c57e7e1b16711669ba7759784107440f8999d2b2d220099431c03e2c",
+          "after": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/f6/f6b9251c934e2c3376f07bd5f425b6eefaca5264921b16ca87cc0626887f5977"
+        },
+        "assets/clip-topics.mp4": {
+          "before": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/23/2300c08c5e19753eac1dc46c18e1913bd03baa94346815367abc04c4385f22c7",
+          "after": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/ba/ba8af6d477c13993e3b7ebe36cec019157e7285509540a8a68249a79bae56520"
+        },
+        "assets/clip-transcript.mp4": {
+          "before": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/95/95b9c4d2217c30d229f871e5f00fb03760077485778b909479e0cdbd198c2047",
+          "after": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/85/85da1935eb3cd0f6097cb8f2bcb295978ee054a65c99d273f0ee62b24933bcb1"
+        },
+        "index.html": {
+          "before": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/18/181c3cc1d6735d0d084d62397817219ee94a3b1484db8d5322a901db08bc1d5c",
+          "after": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/fb/fbf0754f824ac31c31b6e9b4e2b8d2fcb2fa383de3a66b28be8fd13321a23539"
+        }
+      }
+    },
+    "cca3743c-c0f8-47d5-be8c-e229fa05ccc9": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1796650846684,
+      "endedAt": 1796650846684,
+      "files": {
+        "index.html": {
+          "before": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/fb/fbf0754f824ac31c31b6e9b4e2b8d2fcb2fa383de3a66b28be8fd13321a23539",
+          "after": "/Users/alexandertalaverakarslake/.cache/hyperframes/history/667da6ac-6f27-44fb-bfb7-583e18f52895/blobs/3b/3b0239390db985e951379725db0a33586b15f2b7efa57464e683252893ade484"
+        }
+      }
+    }
+  },
+  "checks": {
+    "latest": null,
+    "revisions": {},
+    "unversioned": []
+  },
+  "snapshots": {
+    "latest": null,
+    "revisions": {},
+    "unversioned": []
+  },
+  "renders": {
+    "latest": {
+      "id": "8d9cb045-31e0-4669-9a91-25c66ecc42c8",
+      "completedAt": 1796650864550,
+      "output": "/Users/alexandertalaverakarslake/Documents/GitHub/yap/videos/launch/output/yap-x.mp4",
+      "status": "completed",
+      "revision": "cca3743c-c0f8-47d5-be8c-e229fa05ccc9"
+    },
+    "retainedRevisions": [
+      "cca3743c-c0f8-47d5-be8c-e229fa05ccc9",
+      "4a67d120-a5e6-4258-9b21-c5a6438c8260"
+    ]
+  },
+  "pendingArtifactCleanup": []
+}

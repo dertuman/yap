@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1080,height=1080">
+<script src="assets/gsap.min.js"></script>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#101114;color:#f6f6f7;font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased}
+#root{position:relative;width:1080px;height:1080px;background:radial-gradient(ellipse at 82% 16%,#2b1c12 0%,#131418 52%,#0e0f12 100%);overflow:hidden}
+.scene{position:absolute;inset:0;padding:56px 68px;opacity:1;z-index:1}
+.brand{display:flex;align-items:center;gap:14px;font-weight:700;font-size:26px;letter-spacing:-.4px}
+.brand img{width:50px;height:50px;border-radius:12px}
+.tag{margin-left:8px;font-size:16px;font-weight:600;letter-spacing:.4px;color:#ffb469;background:rgba(255,107,26,.14);border:1px solid rgba(255,107,26,.28);padding:5px 12px;border-radius:999px}
+.num{margin-left:auto;font-size:20px;letter-spacing:2px;color:#8e94a0;font-weight:500}
+h1{font-size:62px;line-height:1.05;letter-spacing:-3.2px;margin:34px 0 12px;font-weight:750;color:#fbfbfc}
+.sub{font-size:26px;letter-spacing:-.4px;color:#b8bec9;margin:0;line-height:1.3}
+.stage-video{position:absolute;left:68px;top:344px;width:944px;height:562px;border-radius:20px;border:1px solid rgba(255,255,255,.11);box-shadow:0 22px 64px rgba(0,0,0,.62);object-fit:cover;background:#141519;z-index:2;display:block}
+.toast{position:absolute;right:94px;top:572px;z-index:5;display:flex;align-items:center;gap:10px;background:rgba(16,18,24,.94);border:1px solid rgba(77,163,255,.55);color:#eef4ff;font-size:20px;font-weight:650;padding:10px 18px;border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.6);opacity:0}
+.toast .kbd{background:#ff6b1a;color:#fff;padding:3px 10px;border-radius:7px;font-size:18px;font-weight:700}
+.toast .bolt{color:#4da3ff;font-weight:700}
+.keyrow{position:absolute;left:68px;right:68px;bottom:70px;display:flex;align-items:center;gap:14px;font-size:22px;color:#d6d9e0;flex-wrap:nowrap}
+.key{background:#262930;border:1px solid rgba(255,255,255,.09);padding:10px 16px;border-radius:10px;color:#fff;font-weight:650;box-shadow:0 3px 0 #08090a;white-space:nowrap}
+.key.orange{background:#ff6b1a;border-color:#ff8a47;box-shadow:0 3px 0 #8a3100}
+.sep{color:#6f7582;font-size:22px}
+.pill{display:inline-flex;align-items:center;gap:10px;border-radius:10px;padding:10px 16px;background:#20232a;border:1px solid rgba(255,255,255,.08);color:#f0f2f5;font-weight:600;white-space:nowrap}
+.dot{width:11px;height:11px;border-radius:50%;display:inline-block}
+.dot.green{background:#4cd98b;box-shadow:0 0 10px rgba(76,217,139,.6)}
+.dot.orange{background:#ff6b1a;box-shadow:0 0 10px rgba(255,107,26,.6)}
+.footer{position:absolute;bottom:24px;left:68px;right:68px;display:flex;justify-content:space-between;color:#787e8a;font-size:16px;letter-spacing:.2px}
+.end{display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center}
+.end img{width:164px;height:164px;margin-bottom:32px;border-radius:36px;box-shadow:0 20px 56px rgba(255,107,26,.28)}
+.end h1{font-size:90px;margin:0;letter-spacing:-4.5px}
+.end p{font-size:32px;color:#bdc2cc;line-height:1.42;margin:24px 0 42px;max-width:780px}
+.end .link{font-size:28px;background:#23262e;border:1px solid rgba(255,107,26,.38);border-radius:14px;padding:20px 32px;color:#fff;font-weight:650;letter-spacing:-.3px}
+.end .meta{margin-top:26px;font-size:20px;color:#8a909d;letter-spacing:.3px}
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="24" data-width="1080" data-height="1080" data-fps="30">
+
+  <section id="s1" class="scene clip" data-start="0" data-duration="6.5" data-track-index="1">
+    <div class="brand">
+      <img src="assets/logo.svg" alt="Yap">
+      <span>Yap</span>
+      <span class="tag">Local Whisper</span>
+      <span class="num">01 / 03</span>
+    </div>
+    <h1>Stop paying to talk<br>to your Mac.</h1>
+    <p class="sub">Tap right ⌘ to dictate anywhere. Or capture both sides of a call.</p>
+    <div class="keyrow">
+      <span class="key orange">Right ⌘</span>
+      <span>Dictate</span>
+      <span class="sep">·</span>
+      <span class="pill"><i class="dot green"></i> 563 ms local</span>
+      <span class="pill">ES + EN bilingual</span>
+    </div>
+    <div class="footer">
+      <span>Actual Yap Call Copilot transcript (scripted clinic call)</span>
+      <span>whisper.cpp · large-v3-turbo</span>
+    </div>
+  </section>
+
+  <section id="s2" class="scene clip" data-start="6.5" data-duration="7.5" data-track-index="1">
+    <div class="brand">
+      <img src="assets/logo.svg" alt="Yap">
+      <span>Yap</span>
+      <span class="tag">Call Copilot</span>
+      <span class="num">02 / 03</span>
+    </div>
+    <h1>Press Y mid-call.<br>Work starts now.</h1>
+    <p class="sub">Agreements turn into coding agent tasks while you keep talking.</p>
+    <div class="keyrow">
+      <span class="key orange">Y</span>
+      <span>Start agent</span>
+      <span class="sep">·</span>
+      <span class="key">N</span>
+      <span>Skip</span>
+      <span class="sep">·</span>
+      <span class="key">T</span>
+      <span>Write task</span>
+    </div>
+    <div class="footer">
+      <span>Actual Yap Call Copilot UI (scripted clinic call)</span>
+      <span>One key, no mouse</span>
+    </div>
+  </section>
+
+  <section id="s3" class="scene clip" data-start="14" data-duration="6" data-track-index="1">
+    <div class="brand">
+      <img src="assets/logo.svg" alt="Yap">
+      <span>Yap</span>
+      <span class="tag">Built for devs</span>
+      <span class="num">03 / 03</span>
+    </div>
+    <h1>Nothing agreed<br>gets lost.</h1>
+    <p class="sub">Topics, outcomes, custom repo vocabulary and local history.</p>
+    <div class="keyrow">
+      <span class="pill">words.txt + repos.txt</span>
+      <span class="pill">Chat Style</span>
+      <span class="pill"><i class="dot orange"></i> Zero subscription</span>
+    </div>
+    <div class="footer">
+      <span>Actual Yap Call Copilot UI</span>
+      <span>Audio never leaves your Mac</span>
+    </div>
+  </section>
+
+  <section id="s4" class="scene clip end" data-start="20" data-duration="4" data-track-index="1">
+    <img src="assets/logo.svg" alt="Yap">
+    <h1>Yap.</h1>
+    <p>Local Whisper dictation and Call Copilot for Mac.<br>Free forever. MIT open source.</p>
+    <div class="link">github.com/dertuman/yap</div>
+    <div class="meta">Apple Silicon · macOS · No account · No cloud audio</div>
+  </section>
+
+  <video id="v1" class="stage-video clip" src="assets/clip-transcript.mp4" muted playsinline data-start="0" data-duration="6.5" data-track-index="2" data-media-start="0"></video>
+  <video id="v2" class="stage-video clip" src="assets/clip-approve.mp4" muted playsinline data-start="6.5" data-duration="7.5" data-track-index="2" data-media-start="0"></video>
+  <video id="v3" class="stage-video clip" src="assets/clip-topics.mp4" muted playsinline data-start="14" data-duration="6" data-track-index="2" data-media-start="0"></video>
+
+  <div id="y-toast" class="toast"><span class="kbd">Y</span><span>Approved</span><span class="bolt">Agent working</span></div>
+
+</div>
+<script>
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+
+for (const [id, vid, start] of [['s1', 'v1', 0], ['s2', 'v2', 6.5], ['s3', 'v3', 14], ['s4', null, 20]]) {
+  tl.fromTo('#' + id + ' h1', { y: 22, opacity: 0 }, { y: 0, opacity: 1, duration: 0.42, ease: 'power3.out' }, start);
+  if (id !== 's4') {
+    tl.fromTo('#' + id + ' .sub', { y: 12, opacity: 0 }, { y: 0, opacity: 1, duration: 0.34, ease: 'power2.out' }, start + 0.14);
+    tl.fromTo('#' + vid, { y: 18, scale: 0.985, opacity: 0 }, { y: 0, scale: 1, opacity: 1, duration: 0.48, ease: 'power3.out' }, start + 0.16);
+    tl.fromTo('#' + id + ' .keyrow', { y: 12, opacity: 0 }, { y: 0, opacity: 1, duration: 0.36, ease: 'power2.out' }, start + 0.4);
+  } else {
+    tl.fromTo('#s4 img', { scale: 0.88, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.45, ease: 'back.out(1.4)' }, start);
+    tl.fromTo('#s4 p', { y: 14, opacity: 0 }, { y: 0, opacity: 1, duration: 0.38, ease: 'power2.out' }, start + 0.2);
+    tl.fromTo('#s4 .link', { y: 14, opacity: 0 }, { y: 0, opacity: 1, duration: 0.38, ease: 'power2.out' }, start + 0.35);
+    tl.fromTo('#s4 .meta', { opacity: 0 }, { opacity: 1, duration: 0.35, ease: 'power2.out' }, start + 0.5);
+  }
+}
+
+// Approval toast right as card 1 flips orange -> blue Working at 6.5 + 2.17 = 8.67s
+tl.fromTo('#y-toast', { y: 12, opacity: 0 }, { y: 0, opacity: 1, duration: 0.24, ease: 'power2.out' }, 8.65);
+tl.to('#y-toast', { opacity: 0, y: -6, duration: 0.3, ease: 'power2.in' }, 12.8);
+
+tl.to({}, { duration: 0.01 }, 23.99);
+window.__timelines.main = tl;
+</script>
+</body>
+</html>
